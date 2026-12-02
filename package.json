@@ -1,0 +1,87 @@
+{
+  "name": "autopush",
+  "displayName": "AutoPush",
+  "description": "Intelligent GitHub automation for VS Code",
+  "version": "0.2.0",
+  "publisher": "Deva",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": ["SCM Providers"],
+  "keywords": [
+    "git",
+    "github",
+    "autopush",
+    "ollama",
+    "gemma",
+    "commit",
+    "automation"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "workspaceContains:.git"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "autopush.toggle",
+        "title": "AutoPush: Toggle Automatic Sync"
+      },
+      {
+        "command": "autopush.syncNow",
+        "title": "AutoPush: Sync Now"
+      },
+      {
+        "command": "autopush.showStatus",
+        "title": "AutoPush: Show Status"
+      },
+      {
+        "command": "autopush.openDashboard",
+        "title": "AutoPush: Open Dashboard"
+      }
+    ],
+    "configuration": {
+      "title": "AutoPush",
+      "properties": {
+        "autopush.autoSync": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable automatic commit and push."
+        },
+        "autopush.debounceSeconds": {
+          "type": "number",
+          "default": 10,
+          "minimum": 3,
+          "maximum": 120,
+          "description": "Quiet period before automatic synchronization."
+        },
+        "autopush.ollamaUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434",
+          "description": "Local Ollama server URL."
+        },
+        "autopush.ollamaModel": {
+          "type": "string",
+          "default": "gemma3:4b",
+          "description": "Local AI model for commit messages."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && tsc -p tsconfig.test.json && node --test .vscode-test/out/test/reliability.test.js"
+  },
+  "dependencies": {
+    "simple-git": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.0.0"
+  }
+}

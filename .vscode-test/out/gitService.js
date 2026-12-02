@@ -1,0 +1,966 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.PushFailedError = exports.NonRetryableSyncError = exports.NoChangesError = void 0;
+exports.isGitRepository = isGitRepository;
+exports.resolveRepoRoot = resolveRepoRoot;
+exports.unstageAllChanges = unstageAllChanges;
+exports.classifyPushError = classifyPushError;
+exports.isTransientPushFailure = isTransientPushFailure;
+exports.resolveValidationBatch = resolveValidationBatch;
+exports.getUnstagedFiles = getUnstagedFiles;
+exports.syncFiles = syncFiles;
+exports.retryPendingPush = retryPendingPush;
+exports.getDashboardSnapshot = getDashboardSnapshot;
+exports.getDiffForFiles = getDiffForFiles;
+const simple_git_1 = require("simple-git");
+const child_process_1 = require("child_process");
+const fs = __importStar(require("fs"));
+const path = __importStar(require("path"));
+const aiService_1 = require("./aiService");
+const securityService_1 = require("./securityService");
+class NoChangesError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "NoChangesError";
+    }
+}
+exports.NoChangesError = NoChangesError;
+class NonRetryableSyncError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "NonRetryableSyncError";
+    }
+}
+exports.NonRetryableSyncError = NonRetryableSyncError;
+class PushFailedError extends Error {
+    pendingPush;
+    failureKind;
+    files;
+    constructor(message, pendingPush, failureKind, files) {
+        super(message);
+        this.name = "PushFailedError";
+        this.pendingPush = pendingPush;
+        this.failureKind = failureKind;
+        this.files = files;
+    }
+}
+exports.PushFailedError = PushFailedError;
+/**
+ * Checks whether a directory resides inside a Git working tree.
+ */
+async function isGitRepository(root) {
+    if (!root || !fs.existsSync(root)) {
+        return false;
+    }
+    try {
+        const git = (0, simple_git_1.simpleGit)(root);
+        const top = await git.revparse(["--show-toplevel"]);
+        return Boolean(top.trim());
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * Resolves the normalized Git repository top-level directory.
+ */
+async function resolveRepoRoot(root) {
+    if (!root || !fs.existsSync(root)) {
+        throw new NonRetryableSyncError("Workspace folder does not exist.");
+    }
+    const git = (0, simple_git_1.simpleGit)(root);
+    try {
+        const repoRoot = (await git.revparse(["--show-toplevel"])).trim();
+        if (!repoRoot) {
+            throw new NonRetryableSyncError("Workspace is not a Git repository.");
+        }
+        return path.resolve(repoRoot);
+    }
+    catch (error) {
+        const msg = String(error);
+        if (/not a git repository/i.test(msg)) {
+            throw new NonRetryableSyncError("Workspace is not a Git repository.");
+        }
+        throw error;
+    }
+}
+/**
+ * Detects any staged changes in the Git index, including renames and copies.
+ */
+function hasStagedChanges(status) {
+    return status.files.some(file => file.index !== " " && file.index !== "?" && file.index !== "!");
+}
+function getStagedFilePaths(status) {
+    return status.files
+        .filter(file => file.index !== " " && file.index !== "?" && file.index !== "!")
+        .map(file => file.path.replace(/\\/g, "/"));
+}
+function listStagedRelativePaths(repoRoot, status) {
+    const res = (0, child_process_1.spawnSync)("git", ["diff", "--cached", "--name-only", "-z"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        windowsHide: true
+    });
+    if (res.status === 0 && res.stdout) {
+        const paths = res.stdout
+            .split("\0")
+            .map(entry => entry.trim().replace(/\\/g, "/"))
+            .filter(Boolean);
+        if (paths.length > 0) {
+            return [...new Set(paths)].sort((a, b) => a.localeCompare(b));
+        }
+    }
+    return [...new Set(getStagedFilePaths(status))].sort((a, b) => a.localeCompare(b));
+}
+/**
+ * Unstages all currently staged index changes without modifying working directory files.
+ */
+async function unstageAllChanges(root) {
+    const repoRoot = await resolveRepoRoot(root);
+    const git = (0, simple_git_1.simpleGit)(repoRoot);
+    const status = await git.status();
+    const staged = listStagedRelativePaths(repoRoot, status);
+    if (staged.length === 0) {
+        return [];
+    }
+    if (await refExists(repoRoot, "HEAD")) {
+        await git.raw(["reset", "-q", "HEAD"]);
+    }
+    else {
+        await git.raw(["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."]);
+    }
+    return staged;
+}
+/**
+ * Classifies Git push/fetch failures to prevent unsafe or endless retries.
+ */
+function classifyPushError(error) {
+    const text = String(error);
+    if (/non-fast-forward|fetch first|updates were rejected|tip of your current branch is behind|cannot lock ref/i.test(text)) {
+        return "diverged";
+    }
+    if (/authentication failed|permission denied|could not read username|invalid username|access denied|403|401|publickey/i.test(text)) {
+        return "auth";
+    }
+    if (/does not appear to be a git repository|repository .* not found|no such remote|could not find remote|no configured push destination/i.test(text)) {
+        return "missing-remote";
+    }
+    if (/could not resolve host|timed out|timeout|econnrefused|ehostunreach|enetunreach|connection reset|failed to connect|unable to access|network/i.test(text)) {
+        return "network";
+    }
+    return "unknown";
+}
+function isTransientPushFailure(kind) {
+    return kind === "network" || kind === "unknown";
+}
+function runGitExitZero(repoRoot, args) {
+    const result = (0, child_process_1.spawnSync)("git", args, {
+        cwd: repoRoot,
+        encoding: "utf8",
+        windowsHide: true
+    });
+    return result.status === 0;
+}
+async function refExists(repoRoot, ref) {
+    return runGitExitZero(repoRoot, ["rev-parse", "--verify", "--quiet", ref]);
+}
+async function isAncestor(repoRoot, ancestor, descendant) {
+    return runGitExitZero(repoRoot, ["merge-base", "--is-ancestor", ancestor, descendant]);
+}
+/**
+ * Unstages paths staged during a failed commit attempt without touching working files.
+ */
+async function unstagePathsSafely(git, repoRoot, paths) {
+    if (paths.length === 0) {
+        return;
+    }
+    try {
+        if (await refExists(repoRoot, "HEAD")) {
+            await git.raw(["reset", "-q", "HEAD", "--", ...paths]);
+        }
+        else {
+            await git.raw(["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", ...paths]);
+        }
+    }
+    catch {
+        // Best-effort cleanup so original error surfaces intact.
+    }
+}
+function filterActionablePaths(repoRoot, status, absolutePaths) {
+    const safeRelative = (0, securityService_1.getSafeRelativePaths)(repoRoot, absolutePaths);
+    const nonIgnored = (0, securityService_1.filterGitIgnoredPaths)(repoRoot, safeRelative);
+    if (nonIgnored.length === 0) {
+        return [];
+    }
+    const trackedChanges = status.files.map(file => file.path.replace(/\\/g, "/"));
+    return nonIgnored.filter(rel => {
+        const abs = path.resolve(repoRoot, rel);
+        try {
+            const stat = fs.lstatSync(abs);
+            if (!stat.isDirectory()) {
+                return true;
+            }
+        }
+        catch {
+            // Path does not exist on disk: keep only if Git tracks it (deletion).
+        }
+        const prefix = `${rel}/`;
+        return trackedChanges.some(tracked => tracked === rel || tracked.startsWith(prefix));
+    });
+}
+/**
+ * Resolves eligible files and their Git change types prior to validation/staging.
+ */
+async function resolveValidationBatch(root, candidateAbsolutePaths, includeStaged = false) {
+    const repoRoot = await resolveRepoRoot(root);
+    const git = (0, simple_git_1.simpleGit)(repoRoot);
+    const status = await git.status();
+    const preStagedPaths = listStagedRelativePaths(repoRoot, status);
+    const stagedSet = new Set(preStagedPaths);
+    const statusByRel = new Map(status.files.map(file => [file.path.replace(/\\/g, "/"), file]));
+    const targetRels = candidateAbsolutePaths
+        ? filterActionablePaths(repoRoot, status, candidateAbsolutePaths)
+        : (() => {
+            const workingCandidates = status.files
+                .filter(file => (file.index === " " && file.working_dir !== " ") ||
+                (file.index === "?" && file.working_dir === "?"))
+                .map(file => path.resolve(repoRoot, file.path));
+            const safe = (0, securityService_1.getSafeRelativePaths)(repoRoot, workingCandidates);
+            return (0, securityService_1.filterGitIgnoredPaths)(repoRoot, safe);
+        })();
+    const allTargetRels = includeStaged
+        ? [...new Set([...targetRels, ...preStagedPaths.filter(p => !(0, securityService_1.isSensitivePath)(p))])]
+        : targetRels;
+    const targets = [];
+    for (const rel of allTargetRels) {
+        const abs = path.resolve(repoRoot, rel);
+        const st = statusByRel.get(rel);
+        let changeType = "modified";
+        if ((st?.index === "?" && st?.working_dir === "?") || st?.index === "A") {
+            changeType = "added";
+        }
+        else if (st?.working_dir === "D" || st?.index === "D" || !fs.existsSync(abs)) {
+            changeType = "deleted";
+        }
+        else if (stagedSet.has(rel) && st?.index === "A") {
+            changeType = "added";
+        }
+        targets.push({
+            relativePath: rel,
+            absolutePath: abs,
+            changeType
+        });
+    }
+    return {
+        repoRoot,
+        detached: status.detached,
+        hasConflicts: status.conflicted.length > 0,
+        hasUnrelatedStaged: hasStagedChanges(status),
+        preStagedPaths,
+        targets
+    };
+}
+async function getUnstagedFiles(root) {
+    const repoRoot = await resolveRepoRoot(root);
+    const git = (0, simple_git_1.simpleGit)(repoRoot);
+    const status = await git.status();
+    if (status.conflicted.length > 0) {
+        throw new NonRetryableSyncError("Resolve Git merge conflicts first.");
+    }
+    if (hasStagedChanges(status)) {
+        throw new NonRetryableSyncError("You already have staged changes. Commit or unstage them first.");
+    }
+    const candidates = status.files
+        .filter(file => (file.index === " " && file.working_dir !== " ") ||
+        (file.index === "?" && file.working_dir === "?"))
+        .map(file => path.resolve(repoRoot, file.path));
+    const safeRelative = (0, securityService_1.getSafeRelativePaths)(repoRoot, candidates);
+    const nonIgnored = (0, securityService_1.filterGitIgnoredPaths)(repoRoot, safeRelative);
+    return nonIgnored.map(rel => path.resolve(repoRoot, rel));
+}
+async function syncFiles(root, absolutePaths, customMessage, options) {
+    const repoRoot = await resolveRepoRoot(root);
+    const git = (0, simple_git_1.simpleGit)(repoRoot);
+    const initialStatus = await git.status();
+    if (initialStatus.detached) {
+        throw new NonRetryableSyncError("Detached HEAD detected. Checkout a branch first.");
+    }
+    if (initialStatus.conflicted.length > 0) {
+        throw new NonRetryableSyncError("Git conflicts detected. Resolve them first.");
+    }
+    const preStagedPaths = listStagedRelativePaths(repoRoot, initialStatus);
+    if (preStagedPaths.some(p => (0, securityService_1.isSensitivePath)(p))) {
+        throw new NonRetryableSyncError("Sensitive file staged in Git index. Unstage it before committing.");
+    }
+    const includeStaged = Boolean(options?.includeStaged);
+    if (!includeStaged && hasStagedChanges(initialStatus)) {
+        throw new NonRetryableSyncError("Unrelated staged changes detected. Commit or unstage them first.");
+    }
+    const remotes = await git.getRemotes(true);
+    const remote = remotes.find(item => item.name === "origin");
+    if (!remote) {
+        throw new NonRetryableSyncError("No origin remote configured.");
+    }
+    const branch = initialStatus.current;
+    if (!branch) {
+        throw new NonRetryableSyncError("Unable to detect current Git branch.");
+    }
+    const paths = filterActionablePaths(repoRoot, initialStatus, absolutePaths);
+    if (paths.length === 0 && !(includeStaged && preStagedPaths.length > 0)) {
+        throw new NoChangesError("No eligible file changes found.");
+    }
+    // Stage only the eligible files selected by AutoPush.
+    if (paths.length > 0) {
+        await git.raw(["add", "-A", "--", ...paths]);
+    }
+    const newlyStagedSet = new Set(preStagedPaths);
+    const pathsToRollback = paths.filter(rel => !newlyStagedSet.has(rel));
+    let committed = false;
+    let message = "";
+    let stagedFiles = [];
+    try {
+        const stagedStatus = await git.status();
+        stagedFiles = getStagedFilePaths(stagedStatus);
+        if (stagedFiles.length === 0) {
+            throw new NoChangesError("No changes available to commit.");
+        }
+        const diff = await git.diff(["--cached"]);
+        const trimmedCustom = customMessage?.trim();
+        message = trimmedCustom
+            ? trimmedCustom
+            : await (0, aiService_1.generateCommitMessage)(diff, stagedFiles);
+        // Create a normal commit, never amend an existing commit.
+        await git.commit(message);
+        committed = true;
+    }
+    catch (error) {
+        if (!committed) {
+            await unstagePathsSafely(git, repoRoot, pathsToRollback);
+        }
+        throw error;
+    }
+    const commitHash = (await git.revparse(["HEAD"])).trim();
+    try {
+        // No force push. Git rejects non-fast-forward updates.
+        await git.raw([
+            "push",
+            "--set-upstream",
+            "origin",
+            branch
+        ]);
+        return {
+            message,
+            pushed: true,
+            files: stagedFiles,
+            commitHash,
+            branch
+        };
+    }
+    catch (error) {
+        const failureKind = classifyPushError(error);
+        const errorText = String(error);
+        const pendingPush = {
+            repoRoot,
+            commitHash,
+            branch,
+            message,
+            createdAt: new Date().toISOString(),
+            retryCount: 0,
+            lastError: errorText,
+            failureKind,
+            blockedReason: isTransientPushFailure(failureKind)
+                ? undefined
+                : `Push blocked (${failureKind}): ${errorText}`
+        };
+        throw new PushFailedError(`Commit created successfully, but push failed. ` +
+            `Commit: ${message}. Error: ${errorText}`, pendingPush, failureKind, stagedFiles);
+    }
+}
+/**
+ * Retries pushing a previously preserved local commit without creating duplicate commits.
+ */
+async function retryPendingPush(root, pending) {
+    const repoRoot = await resolveRepoRoot(root);
+    if (path.resolve(repoRoot).toLowerCase() !== path.resolve(pending.repoRoot).toLowerCase()) {
+        return {
+            status: "cleared",
+            reason: "Pending push belonged to a different repository."
+        };
+    }
+    const git = (0, simple_git_1.simpleGit)(repoRoot);
+    const status = await git.status();
+    if (status.detached) {
+        return {
+            status: "blocked",
+            failureKind: "detached",
+            reason: `Detached HEAD detected. Checkout branch '${pending.branch}' to push.`
+        };
+    }
+    if (status.conflicted.length > 0) {
+        return {
+            status: "blocked",
+            failureKind: "unknown",
+            reason: "Git conflicts detected. Resolve them before pushing."
+        };
+    }
+    const remotes = await git.getRemotes(true);
+    const origin = remotes.find(item => item.name === "origin");
+    if (!origin) {
+        return {
+            status: "blocked",
+            failureKind: "missing-remote",
+            reason: "No origin remote configured."
+        };
+    }
+    const remoteRef = `refs/remotes/origin/${pending.branch}`;
+    if (status.current !== pending.branch) {
+        if ((await refExists(repoRoot, pending.commitHash)) &&
+            (await refExists(repoRoot, remoteRef)) &&
+            (await isAncestor(repoRoot, pending.commitHash, remoteRef))) {
+            return {
+                status: "already-pushed",
+                reason: `Pending commit is already pushed on 'origin/${pending.branch}'.`
+            };
+        }
+        return {
+            status: "blocked",
+            failureKind: "branch-changed",
+            reason: `Branch changed from '${pending.branch}' to '${status.current ?? "unknown"}'. ` +
+                `Switch back to '${pending.branch}' or push commit ${pending.commitHash.slice(0, 7)} manually.`
+        };
+    }
+    if (!(await refExists(repoRoot, pending.commitHash)) ||
+        !(await isAncestor(repoRoot, pending.commitHash, "HEAD"))) {
+        return {
+            status: "cleared",
+            reason: "Pending commit is no longer present on the current branch."
+        };
+    }
+    // Fetch remote branch state to detect manual pushes or divergence safely.
+    try {
+        await git.raw([
+            "fetch",
+            "origin",
+            `+refs/heads/${pending.branch}:refs/remotes/origin/${pending.branch}`
+        ]);
+    }
+    catch (error) {
+        const text = String(error);
+        if (!/couldn't find remote ref/i.test(text)) {
+            const kind = classifyPushError(error);
+            return {
+                status: isTransientPushFailure(kind) ? "failed" : "blocked",
+                failureKind: kind,
+                reason: text
+            };
+        }
+    }
+    if (await refExists(repoRoot, remoteRef)) {
+        if (await isAncestor(repoRoot, pending.commitHash, remoteRef)) {
+            return {
+                status: "already-pushed",
+                reason: `Commit '${pending.message}' is already on origin/${pending.branch}.`
+            };
+        }
+        if (!(await isAncestor(repoRoot, remoteRef, "HEAD"))) {
+            return {
+                status: "blocked",
+                failureKind: "diverged",
+                reason: `Remote branch 'origin/${pending.branch}' has diverged. ` +
+                    `Pull or rebase manually before pushing.`
+            };
+        }
+    }
+    try {
+        await git.raw([
+            "push",
+            "--set-upstream",
+            "origin",
+            pending.branch
+        ]);
+        return {
+            status: "pushed",
+            message: pending.message
+        };
+    }
+    catch (error) {
+        const kind = classifyPushError(error);
+        return {
+            status: isTransientPushFailure(kind) ? "failed" : "blocked",
+            failureKind: kind,
+            reason: String(error)
+        };
+    }
+}
+function parseRepoDisplayName(remoteUrl, repoRoot) {
+    if (remoteUrl) {
+        const match = remoteUrl.match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/i);
+        if (match) {
+            return `${match[1]} / ${match[2]}`;
+        }
+    }
+    return path.basename(repoRoot) || repoRoot;
+}
+function formatDirectoryLabel(relativePath) {
+    const dir = path.posix.dirname(relativePath);
+    if (!dir || dir === ".") {
+        return "/";
+    }
+    return `${dir}/`;
+}
+function safeFileMtimeIso(absPath) {
+    try {
+        const stat = fs.statSync(absPath);
+        return stat.mtime.toISOString();
+    }
+    catch {
+        return undefined;
+    }
+}
+function readRecentCommits(repoRoot, branch, limit = 10) {
+    if (!runGitExitZero(repoRoot, ["rev-parse", "--verify", "--quiet", "HEAD"])) {
+        return [];
+    }
+    const res = (0, child_process_1.spawnSync)("git", ["log", `-n`, String(limit), "--format=%H%x1f%s%x1f%cI"], { cwd: repoRoot, encoding: "utf8", windowsHide: true });
+    if (res.status !== 0 || !res.stdout) {
+        return [];
+    }
+    const remoteRef = `refs/remotes/origin/${branch}`;
+    const hasRemoteRef = branch
+        ? runGitExitZero(repoRoot, ["rev-parse", "--verify", "--quiet", remoteRef])
+        : false;
+    const commits = [];
+    for (const line of res.stdout.split(/\r?\n/)) {
+        if (!line.trim()) {
+            continue;
+        }
+        const [hash, subject, committedAt] = line.split("\x1f");
+        if (!hash) {
+            continue;
+        }
+        const pushed = hasRemoteRef
+            ? runGitExitZero(repoRoot, ["merge-base", "--is-ancestor", hash, remoteRef])
+            : false;
+        commits.push({
+            hash,
+            subject: subject || "(no commit message)",
+            committedAt: committedAt || "",
+            branch: branch || "HEAD",
+            pushed
+        });
+    }
+    return commits;
+}
+/**
+ * Inspects repository status, eligible changes, protected files, and recent commits for the dashboard.
+ */
+async function getDashboardSnapshot(root) {
+    if (!root || !(await isGitRepository(root))) {
+        return {
+            isGitRepo: false,
+            repoRoot: root || undefined,
+            repoDisplayName: root ? path.basename(root) : "No workspace",
+            branch: "—",
+            detached: false,
+            hasRemote: false,
+            hasConflicts: false,
+            hasUnrelatedStaged: false,
+            stagedFiles: [],
+            hasStagedSensitive: false,
+            files: [],
+            counts: {
+                totalEligible: 0,
+                modified: 0,
+                added: 0,
+                deleted: 0,
+                protected: 0
+            },
+            recentCommits: []
+        };
+    }
+    const repoRoot = await resolveRepoRoot(root);
+    const git = (0, simple_git_1.simpleGit)(repoRoot);
+    const status = await git.status();
+    const remotes = await git.getRemotes(true);
+    const origin = remotes.find(item => item.name === "origin");
+    const remoteUrl = origin?.refs?.push || origin?.refs?.fetch;
+    const branch = status.current || (status.detached ? "HEAD (detached)" : "unknown");
+    const fileEntries = new Map();
+    const workingCandidates = status.files.filter(file => (file.index === " " && file.working_dir !== " ") ||
+        (file.index === "?" && file.working_dir === "?"));
+    const eligibleCandidatePaths = workingCandidates.map(file => path.resolve(repoRoot, file.path));
+    const safePaths = new Set((0, securityService_1.getSafeRelativePaths)(repoRoot, eligibleCandidatePaths));
+    const nonIgnoredPaths = new Set((0, securityService_1.filterGitIgnoredPaths)(repoRoot, [...safePaths]));
+    for (const file of workingCandidates) {
+        const rel = file.path.replace(/\\/g, "/");
+        const abs = path.resolve(repoRoot, rel);
+        if ((0, securityService_1.isSensitivePath)(rel)) {
+            fileEntries.set(rel, {
+                relativePath: rel,
+                fileName: path.posix.basename(rel),
+                directory: formatDirectoryLabel(rel),
+                absolutePath: abs,
+                changeType: "ignored",
+                lastModifiedIso: safeFileMtimeIso(abs),
+                protected: true
+            });
+            continue;
+        }
+        if (!nonIgnoredPaths.has(rel)) {
+            continue;
+        }
+        const changeType = file.index === "?"
+            ? "added"
+            : file.working_dir === "D"
+                ? "deleted"
+                : "modified";
+        fileEntries.set(rel, {
+            relativePath: rel,
+            fileName: path.posix.basename(rel),
+            directory: formatDirectoryLabel(rel),
+            absolutePath: abs,
+            changeType,
+            lastModifiedIso: changeType === "deleted" ? undefined : safeFileMtimeIso(abs),
+            protected: false
+        });
+    }
+    // Surface sensitive files even when ignored by .gitignore so users see they are protected.
+    const ignoredRes = (0, child_process_1.spawnSync)("git", ["status", "--porcelain=v1", "--ignored=matching", "-u", "-z"], { cwd: repoRoot, encoding: "utf8", windowsHide: true });
+    if (ignoredRes.status === 0 && ignoredRes.stdout) {
+        for (const token of ignoredRes.stdout.split("\0")) {
+            if (!token.startsWith("!! ")) {
+                continue;
+            }
+            const rel = token.slice(3).replace(/\\/g, "/").replace(/\/$/, "");
+            if (!rel || fileEntries.has(rel)) {
+                continue;
+            }
+            if (/^\.git(\/|$)|^node_modules(\/|$)|^dist(\/|$)|^build(\/|$)/i.test(rel)) {
+                continue;
+            }
+            if ((0, securityService_1.isSensitivePath)(rel)) {
+                const abs = path.resolve(repoRoot, rel);
+                fileEntries.set(rel, {
+                    relativePath: rel,
+                    fileName: path.posix.basename(rel),
+                    directory: formatDirectoryLabel(rel),
+                    absolutePath: abs,
+                    changeType: "ignored",
+                    lastModifiedIso: safeFileMtimeIso(abs),
+                    protected: true
+                });
+            }
+        }
+    }
+    const files = [...fileEntries.values()].sort((a, b) => {
+        if (a.protected !== b.protected) {
+            return a.protected ? 1 : -1;
+        }
+        return a.relativePath.localeCompare(b.relativePath);
+    });
+    const modified = files.filter(f => f.changeType === "modified").length;
+    const added = files.filter(f => f.changeType === "added").length;
+    const deleted = files.filter(f => f.changeType === "deleted").length;
+    const protectedCount = files.filter(f => f.protected).length;
+    const stagedFiles = listStagedRelativePaths(repoRoot, status);
+    const hasStagedSensitive = stagedFiles.some(rel => (0, securityService_1.isSensitivePath)(rel));
+    return {
+        isGitRepo: true,
+        repoRoot,
+        repoDisplayName: parseRepoDisplayName(remoteUrl, repoRoot),
+        branch,
+        detached: status.detached,
+        hasRemote: Boolean(origin),
+        remoteUrl,
+        hasConflicts: status.conflicted.length > 0,
+        hasUnrelatedStaged: hasStagedChanges(status),
+        stagedFiles,
+        hasStagedSensitive,
+        files,
+        counts: {
+            totalEligible: modified + added + deleted,
+            modified,
+            added,
+            deleted,
+            protected: protectedCount
+        },
+        recentCommits: readRecentCommits(repoRoot, status.current || "")
+    };
+}
+const MAX_PREVIEW_LINES_PER_FILE = 100;
+const MAX_PREVIEW_LINE_CHARS = 220;
+const MAX_COMBINED_DIFF_CHARS = 16000;
+function clipPreviewLine(line) {
+    if (line.length <= MAX_PREVIEW_LINE_CHARS) {
+        return line;
+    }
+    return `${line.slice(0, MAX_PREVIEW_LINE_CHARS)}...`;
+}
+function isGeneratedOrOversizedPreviewPath(rel) {
+    return /\.(map|vsix|min\.js|min\.css|lock)$/i.test(rel) ||
+        /(^|\/)package-lock\.json$/i.test(rel);
+}
+function parseUnifiedDiffHunks(rawDiff) {
+    if (!rawDiff.trim()) {
+        return { hunks: [], additions: 0, deletions: 0, isBinary: false };
+    }
+    if (/^Binary files .* differ$/m.test(rawDiff)) {
+        return { hunks: [], additions: 0, deletions: 0, isBinary: true };
+    }
+    const hunks = [];
+    let currentHunk;
+    let oldLine = 0;
+    let newLine = 0;
+    let additions = 0;
+    let deletions = 0;
+    let previewLineCount = 0;
+    let previewTruncated = false;
+    for (const line of rawDiff.split(/\r?\n/)) {
+        const hunkMatch = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+        if (hunkMatch) {
+            oldLine = Number(hunkMatch[1]);
+            newLine = Number(hunkMatch[2]);
+            if (previewLineCount < MAX_PREVIEW_LINES_PER_FILE) {
+                currentHunk = {
+                    header: clipPreviewLine(line),
+                    lines: []
+                };
+                hunks.push(currentHunk);
+            }
+            continue;
+        }
+        if (!currentHunk) {
+            continue;
+        }
+        if (line.startsWith("+")) {
+            additions += 1;
+            if (previewLineCount < MAX_PREVIEW_LINES_PER_FILE) {
+                currentHunk.lines.push({
+                    type: "add",
+                    newLine: newLine++,
+                    content: clipPreviewLine(line.slice(1))
+                });
+                previewLineCount += 1;
+            }
+            else {
+                previewTruncated = true;
+                newLine++;
+            }
+        }
+        else if (line.startsWith("-")) {
+            deletions += 1;
+            if (previewLineCount < MAX_PREVIEW_LINES_PER_FILE) {
+                currentHunk.lines.push({
+                    type: "del",
+                    oldLine: oldLine++,
+                    content: clipPreviewLine(line.slice(1))
+                });
+                previewLineCount += 1;
+            }
+            else {
+                previewTruncated = true;
+                oldLine++;
+            }
+        }
+        else if (line.startsWith("\\")) {
+            if (previewLineCount < MAX_PREVIEW_LINES_PER_FILE) {
+                currentHunk.lines.push({
+                    type: "meta",
+                    content: clipPreviewLine(line)
+                });
+                previewLineCount += 1;
+            }
+        }
+        else {
+            if (previewLineCount < MAX_PREVIEW_LINES_PER_FILE) {
+                currentHunk.lines.push({
+                    type: "context",
+                    oldLine: oldLine++,
+                    newLine: newLine++,
+                    content: clipPreviewLine(line.startsWith(" ") ? line.slice(1) : line)
+                });
+                previewLineCount += 1;
+            }
+            else {
+                oldLine++;
+                newLine++;
+            }
+        }
+    }
+    return { hunks, additions, deletions, isBinary: false, previewOmitted: previewTruncated };
+}
+/**
+ * Generates real unified diff details and line counts for the selected eligible files.
+ */
+async function getDiffForFiles(root, absolutePaths) {
+    const repoRoot = await resolveRepoRoot(root);
+    const git = (0, simple_git_1.simpleGit)(repoRoot);
+    const status = await git.status();
+    const eligibleRelPaths = filterActionablePaths(repoRoot, status, absolutePaths);
+    const statusByPath = new Map(status.files.map(f => [f.path.replace(/\\/g, "/"), f]));
+    const hasHead = await refExists(repoRoot, "HEAD");
+    const files = [];
+    let combinedDiff = "";
+    let totalAdditions = 0;
+    let totalDeletions = 0;
+    const appendCombinedDiff = (chunk) => {
+        if (!chunk || combinedDiff.length >= MAX_COMBINED_DIFF_CHARS) {
+            return;
+        }
+        const remaining = MAX_COMBINED_DIFF_CHARS - combinedDiff.length;
+        combinedDiff += (combinedDiff ? "\n" : "") + chunk.slice(0, remaining);
+    };
+    for (const rel of eligibleRelPaths) {
+        const abs = path.resolve(repoRoot, rel);
+        const st = statusByPath.get(rel);
+        const isUntracked = st?.index === "?" && st?.working_dir === "?";
+        const isDeleted = st?.working_dir === "D";
+        const generated = isGeneratedOrOversizedPreviewPath(rel);
+        if (isUntracked) {
+            try {
+                const stat = fs.statSync(abs);
+                if (generated || stat.size > 100 * 1024) {
+                    files.push({
+                        relativePath: rel,
+                        absolutePath: abs,
+                        changeType: "added",
+                        additions: 0,
+                        deletions: 0,
+                        hunks: [],
+                        previewOmitted: true
+                    });
+                    continue;
+                }
+                const buf = fs.readFileSync(abs);
+                const sample = buf.subarray(0, 32768);
+                const isBinary = sample.includes(0);
+                if (isBinary) {
+                    files.push({
+                        relativePath: rel,
+                        absolutePath: abs,
+                        changeType: "added",
+                        additions: 0,
+                        deletions: 0,
+                        hunks: [],
+                        isBinary: true
+                    });
+                    appendCombinedDiff(`diff --git a/${rel} b/${rel}\nBinary file ${rel} added`);
+                    continue;
+                }
+                const text = sample.toString("utf8");
+                const rawLines = text.split(/\r?\n/);
+                if (rawLines.length > 1 && rawLines[rawLines.length - 1] === "") {
+                    rawLines.pop();
+                }
+                const previewSlice = rawLines.slice(0, MAX_PREVIEW_LINES_PER_FILE);
+                const header = `@@ -0,0 +1,${previewSlice.length} @@`;
+                const hunkLines = previewSlice.map((content, idx) => ({
+                    type: "add",
+                    newLine: idx + 1,
+                    content: clipPreviewLine(content)
+                }));
+                const syntheticDiff = [
+                    `diff --git a/${rel} b/${rel}`,
+                    `new file mode 100644`,
+                    `--- /dev/null`,
+                    `+++ b/${rel}`,
+                    `@@ -0,0 +1,${rawLines.length} @@`,
+                    ...rawLines.slice(0, 120).map(l => `+${l}`)
+                ].join("\n");
+                appendCombinedDiff(syntheticDiff);
+                totalAdditions += rawLines.length;
+                files.push({
+                    relativePath: rel,
+                    absolutePath: abs,
+                    changeType: "added",
+                    additions: rawLines.length,
+                    deletions: 0,
+                    hunks: [{ header, lines: hunkLines }],
+                    previewOmitted: rawLines.length > MAX_PREVIEW_LINES_PER_FILE
+                });
+            }
+            catch {
+                // Skip unreadable file cleanly.
+            }
+            continue;
+        }
+        if (generated) {
+            files.push({
+                relativePath: rel,
+                absolutePath: abs,
+                changeType: isDeleted ? "deleted" : "modified",
+                additions: 0,
+                deletions: 0,
+                hunks: [],
+                previewOmitted: true
+            });
+            continue;
+        }
+        const diffArgs = hasHead
+            ? ["diff", "--no-color", "HEAD", "--", rel]
+            : ["diff", "--no-color", "--", rel];
+        const diffRes = (0, child_process_1.spawnSync)("git", diffArgs, {
+            cwd: repoRoot,
+            encoding: "utf8",
+            windowsHide: true,
+            maxBuffer: 1024 * 1024
+        });
+        const rawDiff = diffRes.stdout || "";
+        if (rawDiff.trim()) {
+            appendCombinedDiff(rawDiff);
+        }
+        const parsed = parseUnifiedDiffHunks(rawDiff);
+        totalAdditions += parsed.additions;
+        totalDeletions += parsed.deletions;
+        files.push({
+            relativePath: rel,
+            absolutePath: abs,
+            changeType: isDeleted ? "deleted" : "modified",
+            additions: parsed.additions,
+            deletions: parsed.deletions,
+            hunks: parsed.hunks,
+            isBinary: parsed.isBinary,
+            previewOmitted: parsed.previewOmitted
+        });
+    }
+    return {
+        combinedDiff,
+        files,
+        totalAdditions,
+        totalDeletions
+    };
+}
+//# sourceMappingURL=gitService.js.map

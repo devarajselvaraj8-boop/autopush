@@ -1,0 +1,1357 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.activate = activate;
+exports.deactivate = deactivate;
+const vscode = __importStar(require("vscode"));
+const path = __importStar(require("path"));
+const gitService_1 = require("./gitService");
+const changeValidationService_1 = require("./changeValidationService");
+const aiService_1 = require("./aiService");
+const securityService_1 = require("./securityService");
+const dashboardPanel_1 = require("./dashboardPanel");
+const STATE_KEY = "autopush.state.v1";
+const MAX_AUTO_PUSH_RETRIES = 3;
+const MAX_HISTORY_ENTRIES = 30;
+const RETRY_DELAYS_MS = [15000, 30000, 60000];
+let debounceTimer;
+let retryTimer;
+let drainTimer;
+let dashboardRefreshTimer;
+let isSyncing = false;
+let pendingSyncRequested = false;
+const pendingFiles = new Set();
+const modifiedDuringSync = new Set();
+let approvedValidations = {};
+let latestValidation;
+let validationPausedReason;
+let pendingPush;
+let lastSyncAt;
+let lastError;
+let syncHistory = [];
+let activeFolder;
+let activeRoot;
+let activeRepoRoot;
+let isRepoValid = false;
+let repoCheckInFlight;
+let activeWatcher;
+let extensionContext;
+let dashboardStatusBar;
+let statusBar;
+let output;
+const ignoredPatterns = [
+    /^\.git(?:\/|$)/,
+    /(^|\/)node_modules(?:\/|$)/,
+    /(^|\/)\.vscode(?:\/|$)/,
+    /(^|\/)dist(?:\/|$)/,
+    /(^|\/)build(?:\/|$)/,
+    /(^|\/)\.env(?:\..*)?$/,
+    /(^|\/).*\.pem$/,
+    /(^|\/).*\.key$/,
+    /(^|\/)id_rsa$/,
+    /(^|\/).*\.p12$/,
+    /(^|\/).*\.pfx$/
+];
+function isIgnored(file) {
+    const normalized = file.replace(/\\/g, "/");
+    return (ignoredPatterns.some(pattern => pattern.test(normalized)) ||
+        (0, securityService_1.isSensitivePath)(normalized));
+}
+function getAutoSyncEnabled() {
+    return vscode.workspace
+        .getConfiguration("autopush")
+        .get("autoSync", false);
+}
+function clearDebounceTimer() {
+    if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = undefined;
+    }
+}
+function clearRetryTimer() {
+    if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+    }
+}
+function clearDrainTimer() {
+    if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = undefined;
+    }
+}
+function clearDashboardRefreshTimer() {
+    if (dashboardRefreshTimer) {
+        clearTimeout(dashboardRefreshTimer);
+        dashboardRefreshTimer = undefined;
+    }
+}
+function scheduleDashboardRefresh() {
+    clearDashboardRefreshTimer();
+    dashboardRefreshTimer = setTimeout(() => {
+        dashboardRefreshTimer = undefined;
+        dashboardPanel_1.DashboardPanel.refreshIfVisible();
+    }, 200);
+}
+async function persistState() {
+    if (!extensionContext?.workspaceState) {
+        return;
+    }
+    const state = {
+        pendingFiles: [...pendingFiles],
+        pendingPush,
+        lastSyncAt,
+        lastError,
+        syncHistory,
+        approvedValidations
+    };
+    try {
+        await extensionContext.workspaceState.update(STATE_KEY, state);
+    }
+    catch (error) {
+        output?.appendLine(`Failed to persist state: ${String(error)}`);
+    }
+}
+function loadPersistedState() {
+    pendingFiles.clear();
+    approvedValidations = {};
+    latestValidation = undefined;
+    validationPausedReason = undefined;
+    pendingPush = undefined;
+    lastSyncAt = undefined;
+    lastError = undefined;
+    syncHistory = [];
+    const state = extensionContext?.workspaceState?.get(STATE_KEY);
+    if (!state) {
+        return;
+    }
+    if (Array.isArray(state.pendingFiles)) {
+        for (const file of state.pendingFiles) {
+            if (typeof file === "string" && file.length > 0) {
+                pendingFiles.add(file);
+            }
+        }
+    }
+    if (state.pendingPush && typeof state.pendingPush.commitHash === "string") {
+        pendingPush = state.pendingPush;
+    }
+    if (typeof state.lastSyncAt === "string") {
+        lastSyncAt = state.lastSyncAt;
+    }
+    if (typeof state.lastError === "string") {
+        lastError = state.lastError;
+    }
+    if (Array.isArray(state.syncHistory)) {
+        syncHistory = state.syncHistory.slice(0, MAX_HISTORY_ENTRIES);
+    }
+    if (state.approvedValidations && typeof state.approvedValidations === "object") {
+        for (const [k, v] of Object.entries(state.approvedValidations)) {
+            if (typeof k === "string" && typeof v === "string") {
+                approvedValidations[k] = v;
+            }
+        }
+    }
+}
+function buildValidationSummary(report) {
+    const files = report.files.map(entry => ({
+        ...entry,
+        approved: entry.outcome === "NEEDS_REVIEW" &&
+            approvedValidations[entry.relativePath] === entry.fingerprint
+    }));
+    const unapprovedReviewCount = files.filter(f => f.outcome === "NEEDS_REVIEW" && !f.approved).length;
+    return {
+        analyzedAt: report.analyzedAt,
+        totalAnalyzed: report.totalAnalyzed,
+        validCount: report.validCount,
+        needsReviewCount: report.needsReviewCount,
+        rejectedCount: report.rejectedCount,
+        unapprovedReviewCount,
+        overallOutcome: report.overallOutcome,
+        blockingReason: report.blockingReason,
+        files
+    };
+}
+async function runBatchValidation(root, candidatePaths, includeStaged = false) {
+    const resolved = await (0, gitService_1.resolveValidationBatch)(root, candidatePaths, includeStaged);
+    if (resolved.detached ||
+        resolved.hasConflicts ||
+        (!includeStaged && resolved.hasUnrelatedStaged) ||
+        resolved.targets.length === 0) {
+        const emptyReport = await (0, changeValidationService_1.validateChangeBatch)(resolved.repoRoot, [], new Map());
+        return {
+            summary: buildValidationSummary(emptyReport),
+            changedDuringValidation: false,
+            targetPaths: []
+        };
+    }
+    const approvalMap = new Map(Object.entries(approvedValidations));
+    const report = await (0, changeValidationService_1.validateChangeBatch)(resolved.repoRoot, resolved.targets, approvalMap);
+    let changedDuringValidation = false;
+    for (const file of report.files) {
+        const currentFp = (0, changeValidationService_1.computeFileFingerprint)(file.absolutePath, file.changeType);
+        if (currentFp !== file.fingerprint || modifiedDuringSync.has(file.absolutePath)) {
+            changedDuringValidation = true;
+            delete approvedValidations[file.relativePath];
+        }
+    }
+    if (!candidatePaths) {
+        const activeRels = new Set(resolved.targets.map(t => t.relativePath));
+        for (const rel of Object.keys(approvedValidations)) {
+            if (!activeRels.has(rel)) {
+                delete approvedValidations[rel];
+            }
+        }
+        for (const file of report.files) {
+            if (approvedValidations[file.relativePath] &&
+                approvedValidations[file.relativePath] !== file.fingerprint) {
+                delete approvedValidations[file.relativePath];
+            }
+        }
+    }
+    return {
+        summary: buildValidationSummary(report),
+        changedDuringValidation,
+        targetPaths: resolved.targets.map(t => t.relativePath)
+    };
+}
+function addSyncHistoryEntry(entry) {
+    const timestamp = new Date().toISOString();
+    const record = {
+        id: `${timestamp}-${Math.random().toString(36).slice(2, 8)}`,
+        timestamp,
+        ...entry
+    };
+    syncHistory = [record, ...syncHistory].slice(0, MAX_HISTORY_ENTRIES);
+    if (entry.status === "pushed") {
+        lastSyncAt = timestamp;
+        lastError = undefined;
+    }
+    else if (entry.status === "failed") {
+        lastError = entry.error || "Synchronization failed.";
+    }
+}
+function updateStatus() {
+    if (!statusBar) {
+        return;
+    }
+    if (!activeRoot) {
+        statusBar.text = "$(sync) AutoPush: OFF";
+        statusBar.tooltip = "Open a project folder to use AutoPush";
+        statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+        return;
+    }
+    if (!isRepoValid) {
+        statusBar.text = "$(sync) AutoPush: No Repo";
+        statusBar.tooltip = "Workspace is not a Git repository";
+        statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+        return;
+    }
+    if (isSyncing) {
+        statusBar.text = "$(sync~spin) AutoPush: Syncing";
+        statusBar.tooltip = "Synchronizing changes with GitHub";
+        statusBar.backgroundColor = undefined;
+        return;
+    }
+    if (pendingPush) {
+        if (pendingPush.blockedReason) {
+            statusBar.text = "$(warning) AutoPush: Push Blocked";
+            statusBar.tooltip = pendingPush.blockedReason;
+            statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+            return;
+        }
+        statusBar.text = "$(cloud-upload) AutoPush: Pending Push";
+        statusBar.tooltip =
+            `Commit ${pendingPush.commitHash.slice(0, 7)} (${pendingPush.branch}) awaiting push`;
+        statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+        return;
+    }
+    if (validationPausedReason) {
+        statusBar.text = "$(warning) AutoPush: Review/Blocked";
+        statusBar.tooltip = validationPausedReason;
+        statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+        return;
+    }
+    const enabled = getAutoSyncEnabled();
+    statusBar.text = enabled
+        ? "$(sync~spin) AutoPush: ON"
+        : "$(sync) AutoPush: OFF";
+    statusBar.tooltip = enabled
+        ? "Automatic GitHub synchronization enabled"
+        : "Automatic synchronization disabled";
+    statusBar.backgroundColor = enabled
+        ? undefined
+        : new vscode.ThemeColor("statusBarItem.warningBackground");
+}
+function consumeProcessedFiles(processed) {
+    for (const file of processed) {
+        if (!modifiedDuringSync.has(file)) {
+            pendingFiles.delete(file);
+        }
+    }
+    modifiedDuringSync.clear();
+}
+function scheduleDebounceSync(root) {
+    clearDebounceTimer();
+    const rawDelay = vscode.workspace
+        .getConfiguration("autopush")
+        .get("debounceSeconds", 10);
+    const delay = Number.isFinite(rawDelay) && rawDelay > 0 ? rawDelay : 10;
+    debounceTimer = setTimeout(() => {
+        debounceTimer = undefined;
+        if (isSyncing) {
+            pendingSyncRequested = true;
+            return;
+        }
+        void automaticSync(root);
+    }, delay * 1000);
+}
+function scheduleRetryPush(root) {
+    clearRetryTimer();
+    if (!pendingPush || pendingPush.blockedReason || !getAutoSyncEnabled()) {
+        return;
+    }
+    if (pendingPush.retryCount >= MAX_AUTO_PUSH_RETRIES) {
+        pendingPush.blockedReason =
+            "Automatic push retries exhausted. Run 'AutoPush: Sync Now' to retry.";
+        void persistState();
+        updateStatus();
+        dashboardPanel_1.DashboardPanel.refreshIfVisible();
+        output.appendLine(pendingPush.blockedReason);
+        vscode.window.showWarningMessage(`AutoPush: ${pendingPush.blockedReason}`);
+        return;
+    }
+    const delay = RETRY_DELAYS_MS[Math.min(pendingPush.retryCount, RETRY_DELAYS_MS.length - 1)];
+    output.appendLine(`Scheduling push retry #${pendingPush.retryCount + 1} in ${Math.round(delay / 1000)}s.`);
+    retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        void runPendingPushRetry(root, false);
+    }, delay);
+}
+function drainQueuedSyncIfNeeded(root) {
+    clearDrainTimer();
+    if (pendingSyncRequested &&
+        pendingFiles.size > 0 &&
+        getAutoSyncEnabled() &&
+        activeRoot === root &&
+        isRepoValid) {
+        pendingSyncRequested = false;
+        drainTimer = setTimeout(() => {
+            drainTimer = undefined;
+            if (activeRoot === root) {
+                void automaticSync(root);
+            }
+        }, 25);
+    }
+}
+async function runPendingPushRetry(root, isStartup) {
+    if (isSyncing ||
+        !pendingPush ||
+        activeRoot !== root ||
+        !isRepoValid ||
+        !getAutoSyncEnabled()) {
+        return false;
+    }
+    isSyncing = true;
+    updateStatus();
+    dashboardPanel_1.DashboardPanel.refreshIfVisible();
+    const currentPending = pendingPush;
+    output.appendLine(`${isStartup ? "Startup recovery" : "Retrying pending push"} for commit ` +
+        `${currentPending.commitHash.slice(0, 7)} (${currentPending.branch})`);
+    let pushClearedOrSucceeded = false;
+    try {
+        const result = await (0, gitService_1.retryPendingPush)(root, currentPending);
+        if (result.status === "pushed") {
+            pendingPush = undefined;
+            addSyncHistoryEntry({
+                branch: currentPending.branch,
+                commitHash: currentPending.commitHash,
+                message: currentPending.message,
+                status: "pushed",
+                filesCount: 0
+            });
+            await persistState();
+            pushClearedOrSucceeded = true;
+            output.appendLine(`Pending push completed: ${currentPending.message}`);
+            vscode.window.showInformationMessage(`AutoPush: ${currentPending.message} – pushed to GitHub.`);
+        }
+        else if (result.status === "already-pushed" || result.status === "cleared") {
+            pendingPush = undefined;
+            if (result.status === "already-pushed") {
+                addSyncHistoryEntry({
+                    branch: currentPending.branch,
+                    commitHash: currentPending.commitHash,
+                    message: currentPending.message,
+                    status: "pushed",
+                    filesCount: 0
+                });
+            }
+            await persistState();
+            pushClearedOrSucceeded = true;
+            output.appendLine(result.reason ?? "Cleared resolved pending push.");
+        }
+        else if (result.status === "blocked") {
+            pendingPush = {
+                ...currentPending,
+                blockedReason: result.reason,
+                failureKind: result.failureKind,
+                lastError: result.reason
+            };
+            lastError = result.reason;
+            await persistState();
+            output.appendLine(`Push blocked: ${result.reason ?? "Unknown reason"}`);
+            vscode.window.showWarningMessage(`AutoPush: ${result.reason ?? "Push blocked."}`);
+        }
+        else {
+            pendingPush = {
+                ...currentPending,
+                retryCount: isStartup ? 0 : currentPending.retryCount + 1,
+                failureKind: result.failureKind,
+                lastError: result.reason,
+                blockedReason: undefined
+            };
+            lastError = result.reason;
+            await persistState();
+            output.appendLine(`Push retry failed: ${result.reason ?? "Unknown error"}`);
+            scheduleRetryPush(root);
+        }
+    }
+    catch (error) {
+        output.appendLine(`Pending push check failed: ${String(error)}`);
+    }
+    finally {
+        isSyncing = false;
+        updateStatus();
+        dashboardPanel_1.DashboardPanel.refreshIfVisible();
+        drainQueuedSyncIfNeeded(root);
+    }
+    return pushClearedOrSucceeded;
+}
+async function automaticSync(root) {
+    if (isSyncing || activeRoot !== root || !isRepoValid) {
+        if (isSyncing) {
+            pendingSyncRequested = true;
+        }
+        return;
+    }
+    if (!getAutoSyncEnabled()) {
+        return;
+    }
+    if (pendingFiles.size === 0) {
+        if (pendingPush && !pendingPush.blockedReason) {
+            await runPendingPushRetry(root, false);
+        }
+        return;
+    }
+    isSyncing = true;
+    pendingSyncRequested = false;
+    modifiedDuringSync.clear();
+    const files = [...pendingFiles];
+    updateStatus();
+    dashboardPanel_1.DashboardPanel.refreshIfVisible();
+    output.appendLine(`Starting automatic sync: ${files.length} file(s)`);
+    try {
+        if (pendingPush?.blockedReason) {
+            const check = await (0, gitService_1.retryPendingPush)(root, pendingPush);
+            if (check.status === "pushed" || check.status === "already-pushed" || check.status === "cleared") {
+                pendingPush = undefined;
+                await persistState();
+            }
+            else if (check.status === "blocked") {
+                pendingPush = {
+                    ...pendingPush,
+                    blockedReason: check.reason,
+                    failureKind: check.failureKind,
+                    lastError: check.reason
+                };
+                lastError = check.reason;
+                await persistState();
+                output.appendLine(`Automatic sync paused: ${check.reason ?? "Push blocked."}`);
+                vscode.window.showWarningMessage(`AutoPush: ${check.reason ?? "Push blocked. Resolve issue before syncing new changes."}`);
+                return;
+            }
+        }
+        const validationCheck = await runBatchValidation(root, files);
+        if (validationCheck.changedDuringValidation) {
+            pendingSyncRequested = true;
+            output.appendLine("Changes arrived during validation; re-queuing synchronization batch.");
+            return;
+        }
+        if (validationCheck.targetPaths.length > 0) {
+            latestValidation = validationCheck.summary;
+            if (validationCheck.summary.overallOutcome !== "VALID") {
+                const reason = validationCheck.summary.blockingReason ??
+                    "Validation paused automatic synchronization.";
+                validationPausedReason = reason;
+                lastError = reason;
+                await persistState();
+                output.appendLine(`Synchronization paused by validation: ${reason}`);
+                vscode.window.showWarningMessage(`AutoPush: Synchronization paused — ${reason}`);
+                return;
+            }
+        }
+        validationPausedReason = undefined;
+        const result = await (0, gitService_1.syncFiles)(root, files);
+        consumeProcessedFiles(files);
+        for (const rel of validationCheck.targetPaths) {
+            delete approvedValidations[rel];
+        }
+        latestValidation = undefined;
+        pendingPush = undefined;
+        addSyncHistoryEntry({
+            branch: result.branch ?? "HEAD",
+            commitHash: result.commitHash,
+            message: result.message,
+            status: "pushed",
+            filesCount: result.files.length
+        });
+        await persistState();
+        output.appendLine(`Commit: ${result.message}`);
+        vscode.window.showInformationMessage(`AutoPush: ${result.message} – pushed to GitHub.`);
+    }
+    catch (error) {
+        if (error instanceof gitService_1.NoChangesError) {
+            consumeProcessedFiles(files);
+            await persistState();
+            output.appendLine(`Skipped sync: ${error.message}`);
+        }
+        else if (error instanceof gitService_1.PushFailedError) {
+            consumeProcessedFiles(files);
+            pendingPush = error.pendingPush;
+            addSyncHistoryEntry({
+                branch: error.pendingPush.branch,
+                commitHash: error.pendingPush.commitHash,
+                message: error.pendingPush.message,
+                status: "failed",
+                filesCount: error.files.length,
+                error: error.pendingPush.lastError
+            });
+            await persistState();
+            output.appendLine(`ERROR: ${error.message}`);
+            vscode.window.showErrorMessage(`AutoPush: ${error.message}`);
+            if ((0, gitService_1.isTransientPushFailure)(error.failureKind)) {
+                scheduleRetryPush(root);
+            }
+        }
+        else if (error instanceof gitService_1.NonRetryableSyncError) {
+            modifiedDuringSync.clear();
+            pendingSyncRequested = false;
+            lastError = error.message;
+            await persistState();
+            output.appendLine(`ERROR: ${error.message}`);
+            vscode.window.showErrorMessage(`AutoPush: ${error.message}`);
+        }
+        else {
+            const message = String(error);
+            modifiedDuringSync.clear();
+            pendingSyncRequested = false;
+            lastError = message;
+            await persistState();
+            output.appendLine(`ERROR: ${message}`);
+            vscode.window.showErrorMessage(`AutoPush: ${message}`);
+        }
+    }
+    finally {
+        isSyncing = false;
+        updateStatus();
+        dashboardPanel_1.DashboardPanel.refreshIfVisible();
+        drainQueuedSyncIfNeeded(root);
+    }
+}
+function isGitIgnoredFile(fsPath) {
+    const repoRoot = activeRepoRoot ?? activeRoot;
+    if (!repoRoot) {
+        return false;
+    }
+    const relToRepo = path.relative(repoRoot, fsPath)
+        .split(path.sep)
+        .join("/");
+    if (!relToRepo ||
+        relToRepo.startsWith("../") ||
+        path.isAbsolute(relToRepo)) {
+        return false;
+    }
+    if ((0, securityService_1.isSensitivePath)(relToRepo)) {
+        return true;
+    }
+    try {
+        return (0, securityService_1.filterGitIgnoredPaths)(repoRoot, [relToRepo]).length === 0;
+    }
+    catch {
+        return false;
+    }
+}
+function disposeWorkspaceWatcher() {
+    clearDebounceTimer();
+    clearRetryTimer();
+    clearDrainTimer();
+    clearDashboardRefreshTimer();
+    if (activeWatcher) {
+        activeWatcher.dispose();
+        activeWatcher = undefined;
+    }
+}
+async function attachWorkspaceFolder(folder) {
+    disposeWorkspaceWatcher();
+    pendingSyncRequested = false;
+    modifiedDuringSync.clear();
+    activeFolder = folder;
+    activeRoot = folder?.uri.fsPath;
+    activeRepoRoot = undefined;
+    isRepoValid = false;
+    if (!folder || !activeRoot) {
+        pendingFiles.clear();
+        approvedValidations = {};
+        latestValidation = undefined;
+        validationPausedReason = undefined;
+        pendingPush = undefined;
+        lastSyncAt = undefined;
+        lastError = undefined;
+        syncHistory = [];
+        updateStatus();
+        dashboardPanel_1.DashboardPanel.refreshIfVisible();
+        return;
+    }
+    const root = activeRoot;
+    loadPersistedState();
+    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, "**/*"));
+    activeWatcher = watcher;
+    const handleFileEvent = (uri) => {
+        if (activeRoot !== root || !isRepoValid) {
+            return;
+        }
+        const relative = path.relative(root, uri.fsPath)
+            .split(path.sep)
+            .join("/");
+        if (!relative ||
+            relative.startsWith("../") ||
+            path.isAbsolute(relative)) {
+            return;
+        }
+        // Refresh dashboard view on workspace file edits even when autoSync is OFF.
+        if (!/^\.git(?:\/|$)/.test(relative)) {
+            scheduleDashboardRefresh();
+        }
+        if (isIgnored(relative)) {
+            return;
+        }
+        if (!getAutoSyncEnabled()) {
+            return;
+        }
+        if (isGitIgnoredFile(uri.fsPath)) {
+            return;
+        }
+        if (isSyncing) {
+            modifiedDuringSync.add(uri.fsPath);
+        }
+        const repoRel = path.relative(activeRepoRoot ?? root, uri.fsPath)
+            .split(path.sep)
+            .join("/");
+        if (repoRel && approvedValidations[repoRel]) {
+            delete approvedValidations[repoRel];
+        }
+        validationPausedReason = undefined;
+        pendingFiles.add(uri.fsPath);
+        void persistState();
+        output.appendLine(`Detected change: ${relative}`);
+        scheduleDebounceSync(root);
+    };
+    const onFileEvent = (uri) => {
+        if (activeRoot !== root) {
+            return;
+        }
+        if (!isRepoValid && repoCheckInFlight) {
+            void repoCheckInFlight.then(() => handleFileEvent(uri));
+            return;
+        }
+        handleFileEvent(uri);
+    };
+    watcher.onDidChange(onFileEvent);
+    watcher.onDidCreate(onFileEvent);
+    watcher.onDidDelete(onFileEvent);
+    const checkPromise = (async () => {
+        const valid = await (0, gitService_1.isGitRepository)(root);
+        let resolvedRepo;
+        if (valid) {
+            try {
+                resolvedRepo = await (0, gitService_1.resolveRepoRoot)(root);
+            }
+            catch {
+                // Treat as invalid if rev-parse fails.
+            }
+        }
+        if (activeRoot !== root) {
+            return;
+        }
+        isRepoValid = Boolean(valid && resolvedRepo);
+        activeRepoRoot = resolvedRepo;
+    })();
+    repoCheckInFlight = checkPromise;
+    await checkPromise;
+    if (activeRoot !== root) {
+        return;
+    }
+    updateStatus();
+    dashboardPanel_1.DashboardPanel.refreshIfVisible();
+    if (!isRepoValid) {
+        output.appendLine(`Workspace '${root}' is not a Git repository.`);
+        return;
+    }
+    if (pendingPush) {
+        if (getAutoSyncEnabled()) {
+            await runPendingPushRetry(root, true);
+        }
+        else {
+            output.appendLine(`Pending push preserved from previous session: ${pendingPush.commitHash.slice(0, 7)} (${pendingPush.branch})`);
+            vscode.window.showInformationMessage("AutoPush: A previous local commit is waiting to push. Run 'AutoPush: Sync Now' to retry.");
+        }
+    }
+    if (pendingFiles.size > 0 && getAutoSyncEnabled() && !debounceTimer && !isSyncing) {
+        scheduleDebounceSync(root);
+    }
+}
+async function applyAutoSyncSetting(enabled) {
+    if (!vscode.workspace.workspaceFolders?.length) {
+        throw new Error("Open a project folder to change AutoPush settings.");
+    }
+    const settings = vscode.workspace.getConfiguration("autopush");
+    await settings.update("autoSync", enabled, vscode.ConfigurationTarget.Workspace);
+    pendingFiles.clear();
+    pendingSyncRequested = false;
+    modifiedDuringSync.clear();
+    clearDebounceTimer();
+    clearRetryTimer();
+    await persistState();
+    updateStatus();
+    dashboardPanel_1.DashboardPanel.refreshIfVisible();
+    if (enabled && activeRoot && isRepoValid && pendingPush && !pendingPush.blockedReason) {
+        void runPendingPushRetry(activeRoot, false);
+    }
+}
+async function executePendingPushFromAction(root) {
+    if (!pendingPush) {
+        return;
+    }
+    const targetPending = pendingPush;
+    const retryResult = await (0, gitService_1.retryPendingPush)(root, targetPending);
+    if (retryResult.status === "pushed") {
+        pendingPush = undefined;
+        addSyncHistoryEntry({
+            branch: targetPending.branch,
+            commitHash: targetPending.commitHash,
+            message: targetPending.message,
+            status: "pushed",
+            filesCount: 0
+        });
+        await persistState();
+        output.appendLine(`Pending push completed: ${targetPending.message}`);
+    }
+    else if (retryResult.status === "already-pushed" || retryResult.status === "cleared") {
+        pendingPush = undefined;
+        if (retryResult.status === "already-pushed") {
+            addSyncHistoryEntry({
+                branch: targetPending.branch,
+                commitHash: targetPending.commitHash,
+                message: targetPending.message,
+                status: "pushed",
+                filesCount: 0
+            });
+        }
+        await persistState();
+        output.appendLine(retryResult.reason ?? "Cleared resolved pending push.");
+    }
+    else {
+        pendingPush = {
+            ...targetPending,
+            failureKind: retryResult.failureKind,
+            lastError: retryResult.reason,
+            blockedReason: retryResult.status === "blocked"
+                ? retryResult.reason
+                : targetPending.blockedReason
+        };
+        addSyncHistoryEntry({
+            branch: targetPending.branch,
+            commitHash: targetPending.commitHash,
+            message: targetPending.message,
+            status: "failed",
+            filesCount: 0,
+            error: retryResult.reason
+        });
+        await persistState();
+        throw new Error(retryResult.reason ?? "Pending push failed.");
+    }
+}
+async function syncSelectedOrAll(files, customMessage, includeStaged) {
+    if (!activeRoot) {
+        throw new Error("Open a project folder to get started.");
+    }
+    const root = activeRoot;
+    if (!(await (0, gitService_1.isGitRepository)(root))) {
+        isRepoValid = false;
+        updateStatus();
+        throw new Error("This workspace is not a Git repository.");
+    }
+    isRepoValid = true;
+    if (isSyncing) {
+        throw new Error("AutoPush is already synchronizing.");
+    }
+    clearDebounceTimer();
+    clearRetryTimer();
+    isSyncing = true;
+    modifiedDuringSync.clear();
+    updateStatus();
+    dashboardPanel_1.DashboardPanel.refreshIfVisible();
+    try {
+        if (pendingPush) {
+            await executePendingPushFromAction(root);
+            if (files.length === 0 && !includeStaged) {
+                return;
+            }
+        }
+        if (files.length > 0 || includeStaged) {
+            const validationCheck = await runBatchValidation(root, files, Boolean(includeStaged));
+            if (validationCheck.changedDuringValidation) {
+                throw new Error("Changed files were modified during validation. Wait a moment and retry.");
+            }
+            if (validationCheck.targetPaths.length > 0) {
+                latestValidation = validationCheck.summary;
+                if (validationCheck.summary.overallOutcome === "REJECTED") {
+                    const reason = validationCheck.summary.blockingReason ??
+                        "Change validation rejected one or more files.";
+                    validationPausedReason = reason;
+                    throw new gitService_1.NonRetryableSyncError(`Commit blocked by Change Validation: ${reason}`);
+                }
+                if (validationCheck.summary.overallOutcome === "NEEDS_REVIEW") {
+                    const reason = validationCheck.summary.blockingReason ??
+                        "Changes require manual approval before pushing.";
+                    validationPausedReason = reason;
+                    throw new gitService_1.NonRetryableSyncError(`Review required before pushing: ${reason}`);
+                }
+            }
+            validationPausedReason = undefined;
+            const result = await (0, gitService_1.syncFiles)(root, files, customMessage, { includeStaged });
+            consumeProcessedFiles(files);
+            for (const rel of validationCheck.targetPaths) {
+                delete approvedValidations[rel];
+            }
+            latestValidation = undefined;
+            pendingPush = undefined;
+            addSyncHistoryEntry({
+                branch: result.branch ?? "HEAD",
+                commitHash: result.commitHash,
+                message: result.message,
+                status: "pushed",
+                filesCount: result.files.length
+            });
+            await persistState();
+            output.appendLine(`Dashboard sync completed: ${result.message}`);
+            vscode.window.showInformationMessage(`AutoPush: ${result.message}`);
+        }
+    }
+    catch (error) {
+        if (error instanceof gitService_1.PushFailedError) {
+            pendingPush = error.pendingPush;
+            consumeProcessedFiles(files);
+            addSyncHistoryEntry({
+                branch: error.pendingPush.branch,
+                commitHash: error.pendingPush.commitHash,
+                message: error.pendingPush.message,
+                status: "failed",
+                filesCount: error.files.length,
+                error: error.pendingPush.lastError
+            });
+            await persistState();
+            output.appendLine(`ERROR: ${error.message}`);
+        }
+        else {
+            modifiedDuringSync.clear();
+            lastError = error instanceof Error ? error.message : String(error);
+            await persistState();
+        }
+        throw error;
+    }
+    finally {
+        isSyncing = false;
+        updateStatus();
+        dashboardPanel_1.DashboardPanel.refreshIfVisible();
+        drainQueuedSyncIfNeeded(root);
+    }
+}
+function createDashboardController() {
+    return {
+        getState: async () => {
+            if (repoCheckInFlight) {
+                await repoCheckInFlight;
+            }
+            const [gitSnapshot, ollamaStatus] = await Promise.all([
+                (0, gitService_1.getDashboardSnapshot)(activeRoot ?? ""),
+                (0, aiService_1.getOllamaStatus)()
+            ]);
+            if (lastError) {
+                if (!gitSnapshot.hasUnrelatedStaged && /staged/i.test(lastError)) {
+                    lastError = undefined;
+                    void persistState();
+                }
+                else if (!gitSnapshot.hasConflicts && /conflicts/i.test(lastError)) {
+                    lastError = undefined;
+                    void persistState();
+                }
+                else if (gitSnapshot.hasRemote && /No origin remote/i.test(lastError)) {
+                    lastError = undefined;
+                    void persistState();
+                }
+            }
+            let validation;
+            if (activeRoot && gitSnapshot.isGitRepo) {
+                try {
+                    const check = await runBatchValidation(activeRoot);
+                    validation = check.summary;
+                    latestValidation = check.summary;
+                    if (check.summary.overallOutcome === "VALID") {
+                        if (validationPausedReason) {
+                            validationPausedReason = undefined;
+                        }
+                        if (lastError && /validation|rejected|review required/i.test(lastError)) {
+                            lastError = undefined;
+                            void persistState();
+                        }
+                    }
+                    else if (check.summary.blockingReason) {
+                        validationPausedReason = check.summary.blockingReason;
+                    }
+                }
+                catch {
+                    validation = latestValidation;
+                }
+            }
+            else {
+                latestValidation = undefined;
+                validationPausedReason = undefined;
+            }
+            const config = vscode.workspace.getConfiguration("autopush");
+            return {
+                hasWorkspace: Boolean(activeRoot),
+                autoSync: getAutoSyncEnabled(),
+                debounceSeconds: config.get("debounceSeconds", 10),
+                isSyncing,
+                lastSyncAt,
+                lastError,
+                validationPausedReason,
+                pendingPush,
+                git: gitSnapshot,
+                ollama: ollamaStatus,
+                validation,
+                syncHistory
+            };
+        },
+        setAutoSync: async (enabled) => {
+            await applyAutoSyncSetting(enabled);
+        },
+        syncNow: async () => {
+            if (!activeRoot) {
+                throw new Error("Open a project folder to get started.");
+            }
+            if (!(await (0, gitService_1.isGitRepository)(activeRoot))) {
+                isRepoValid = false;
+                updateStatus();
+                throw new Error("This workspace is not a Git repository.");
+            }
+            isRepoValid = true;
+            const files = await (0, gitService_1.getUnstagedFiles)(activeRoot);
+            if (!pendingPush && files.length === 0) {
+                throw new Error("No unstaged changes found.");
+            }
+            await syncSelectedOrAll(files);
+        },
+        retryPush: async () => {
+            if (!pendingPush) {
+                throw new Error("No pending push to retry.");
+            }
+            await syncSelectedOrAll([]);
+        },
+        unstageAll: async () => {
+            if (!activeRoot) {
+                throw new Error("Open a project folder to get started.");
+            }
+            if (!(await (0, gitService_1.isGitRepository)(activeRoot))) {
+                isRepoValid = false;
+                updateStatus();
+                throw new Error("This workspace is not a Git repository.");
+            }
+            isRepoValid = true;
+            if (isSyncing) {
+                throw new Error("AutoPush is already synchronizing.");
+            }
+            const unstaged = await (0, gitService_1.unstageAllChanges)(activeRoot);
+            if (lastError && /staged/i.test(lastError)) {
+                lastError = undefined;
+            }
+            await persistState();
+            updateStatus();
+            dashboardPanel_1.DashboardPanel.refreshIfVisible();
+            output.appendLine(`Unstaged ${unstaged.length} staged file(s).`);
+            return unstaged;
+        },
+        approveValidation: async (relativePath, fingerprint) => {
+            if (!activeRoot || !isRepoValid) {
+                throw new Error("Open a Git repository first.");
+            }
+            if (isSyncing) {
+                throw new Error("Wait for active synchronization to complete before approving.");
+            }
+            const normalizedRel = relativePath.replace(/\\/g, "/");
+            const check = await runBatchValidation(activeRoot);
+            const target = check.summary.files.find(f => f.relativePath === normalizedRel);
+            if (!target) {
+                throw new Error(`File '${normalizedRel}' no longer has pending changes.`);
+            }
+            if (target.outcome === "REJECTED") {
+                throw new Error(`Rejected file '${normalizedRel}' cannot be approved (${target.primaryReason}). Fix the file first.`);
+            }
+            if (target.fingerprint !== fingerprint) {
+                throw new Error(`File '${normalizedRel}' changed since inspection. Refresh and review again.`);
+            }
+            approvedValidations[normalizedRel] = fingerprint;
+            const updated = await runBatchValidation(activeRoot);
+            latestValidation = updated.summary;
+            if (updated.summary.overallOutcome === "VALID") {
+                validationPausedReason = undefined;
+                if (lastError && /validation|rejected|review required/i.test(lastError)) {
+                    lastError = undefined;
+                }
+            }
+            await persistState();
+            updateStatus();
+            output.appendLine(`User approved validation for ${normalizedRel}.`);
+            if (updated.summary.overallOutcome === "VALID" && getAutoSyncEnabled() && pendingFiles.size > 0) {
+                pendingSyncRequested = true;
+                drainQueuedSyncIfNeeded(activeRoot);
+            }
+        },
+        clearValidationApproval: async (relativePath) => {
+            const normalizedRel = relativePath.replace(/\\/g, "/");
+            delete approvedValidations[normalizedRel];
+            await persistState();
+            updateStatus();
+            output.appendLine(`Revoked manual approval for ${normalizedRel}.`);
+        },
+        approveAllReview: async () => {
+            if (!activeRoot || !isRepoValid) {
+                throw new Error("Open a Git repository first.");
+            }
+            if (isSyncing) {
+                throw new Error("Wait for active synchronization to complete before approving.");
+            }
+            const check = await runBatchValidation(activeRoot);
+            if (check.changedDuringValidation) {
+                throw new Error("Files changed during inspection; refresh and try again.");
+            }
+            let count = 0;
+            for (const entry of check.summary.files) {
+                if (entry.outcome === "NEEDS_REVIEW" && approvedValidations[entry.relativePath] !== entry.fingerprint) {
+                    approvedValidations[entry.relativePath] = entry.fingerprint;
+                    count++;
+                }
+            }
+            const updated = await runBatchValidation(activeRoot);
+            latestValidation = updated.summary;
+            if (updated.summary.overallOutcome === "VALID") {
+                validationPausedReason = undefined;
+                if (lastError && /validation|rejected|review required/i.test(lastError)) {
+                    lastError = undefined;
+                }
+            }
+            await persistState();
+            updateStatus();
+            output.appendLine(`Approved ${count} review-pending file(s).`);
+            if (updated.summary.overallOutcome === "VALID" && getAutoSyncEnabled() && pendingFiles.size > 0) {
+                pendingSyncRequested = true;
+                drainQueuedSyncIfNeeded(activeRoot);
+            }
+            return count;
+        },
+        getDiff: async (files) => {
+            if (!activeRoot || !isRepoValid) {
+                return { combinedDiff: "", files: [], totalAdditions: 0, totalDeletions: 0 };
+            }
+            return (0, gitService_1.getDiffForFiles)(activeRoot, files);
+        },
+        generateCommitDraft: async (files) => {
+            if (!activeRoot || !isRepoValid) {
+                throw new Error("Open a Git repository first.");
+            }
+            const diff = await (0, gitService_1.getDiffForFiles)(activeRoot, files);
+            if (diff.files.length === 0) {
+                throw new Error("Select at least one changed file to generate a commit message.");
+            }
+            return (0, aiService_1.generateCommitMessageWithMeta)(diff.combinedDiff, diff.files.map(f => f.relativePath));
+        },
+        commitAndPush: async (files, message, includeStaged) => {
+            const trimmed = message.trim();
+            if (!includeStaged && !trimmed) {
+                throw new Error("Commit message cannot be empty.");
+            }
+            if (!includeStaged && files.length === 0) {
+                throw new Error("Select at least one changed file to commit.");
+            }
+            await syncSelectedOrAll(files, trimmed || undefined, includeStaged);
+        },
+        setOllamaModel: async (model) => {
+            const target = vscode.workspace.workspaceFolders?.length
+                ? vscode.ConfigurationTarget.Workspace
+                : vscode.ConfigurationTarget.Global;
+            await vscode.workspace
+                .getConfiguration("autopush")
+                .update("ollamaModel", model, target);
+        },
+        openSettings: async () => {
+            await vscode.commands.executeCommand("workbench.action.openSettings", "autopush");
+        },
+        openOutput: () => {
+            output.show(true);
+        }
+    };
+}
+function activate(context) {
+    extensionContext = context;
+    output = vscode.window.createOutputChannel("AutoPush");
+    dashboardStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
+    dashboardStatusBar.text = "$(dashboard) Dashboard";
+    dashboardStatusBar.tooltip = "Open AutoPush Dashboard";
+    dashboardStatusBar.command = "autopush.openDashboard";
+    dashboardStatusBar.show();
+    statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+    statusBar.command = "autopush.toggle";
+    statusBar.show();
+    context.subscriptions.push(dashboardStatusBar, statusBar, output);
+    const dashboardController = createDashboardController();
+    // Open AutoPush Webview Dashboard.
+    const openDashboardCommand = vscode.commands.registerCommand("autopush.openDashboard", () => {
+        dashboardPanel_1.DashboardPanel.createOrShow(dashboardController);
+    });
+    // Toggle automatic synchronization.
+    const toggleCommand = vscode.commands.registerCommand("autopush.toggle", async () => {
+        if (!vscode.workspace.workspaceFolders?.length) {
+            vscode.window.showInformationMessage("AutoPush: Open a project folder to get started.");
+            return;
+        }
+        const current = getAutoSyncEnabled();
+        await applyAutoSyncSetting(!current);
+        vscode.window.showInformationMessage(`AutoPush ${!current ? "enabled" : "disabled"}.`);
+    });
+    // Manual synchronization.
+    const syncCommand = vscode.commands.registerCommand("autopush.syncNow", async () => {
+        if (!activeRoot) {
+            vscode.window.showInformationMessage("AutoPush: Open a project folder to get started.");
+            return;
+        }
+        const root = activeRoot;
+        if (!(await (0, gitService_1.isGitRepository)(root))) {
+            isRepoValid = false;
+            updateStatus();
+            vscode.window.showErrorMessage("AutoPush: This workspace is not a Git repository.");
+            return;
+        }
+        isRepoValid = true;
+        if (isSyncing) {
+            vscode.window.showWarningMessage("AutoPush is already synchronizing.");
+            return;
+        }
+        let files = [];
+        try {
+            let filesError;
+            try {
+                files = await (0, gitService_1.getUnstagedFiles)(root);
+            }
+            catch (error) {
+                filesError = error;
+            }
+            if (filesError && !pendingPush) {
+                throw filesError;
+            }
+            if (!pendingPush && files.length === 0) {
+                vscode.window.showInformationMessage("AutoPush: No unstaged changes found.");
+                return;
+            }
+            const promptMessage = pendingPush && files.length > 0
+                ? `Push pending commit and sync ${files.length} changed file(s)?`
+                : pendingPush
+                    ? `Push pending commit "${pendingPush.message}"?`
+                    : `Commit and push ${files.length} changed file(s)?`;
+            const answer = await vscode.window.showInformationMessage(promptMessage, "Yes, Sync", "Cancel");
+            if (answer !== "Yes, Sync") {
+                return;
+            }
+            if (isSyncing) {
+                vscode.window.showWarningMessage("AutoPush is already synchronizing.");
+                return;
+            }
+            clearDebounceTimer();
+            clearRetryTimer();
+            isSyncing = true;
+            modifiedDuringSync.clear();
+            updateStatus();
+            dashboardPanel_1.DashboardPanel.refreshIfVisible();
+            if (pendingPush) {
+                const pushedMsg = pendingPush.message;
+                await executePendingPushFromAction(root);
+                if (files.length === 0) {
+                    vscode.window.showInformationMessage(`AutoPush: ${pushedMsg}`);
+                    return;
+                }
+            }
+            if (filesError) {
+                throw filesError;
+            }
+            if (files.length > 0) {
+                const validationCheck = await runBatchValidation(root, files);
+                if (validationCheck.changedDuringValidation) {
+                    throw new Error("Files modified during validation. Wait a moment and run Sync Now again.");
+                }
+                if (validationCheck.targetPaths.length > 0) {
+                    latestValidation = validationCheck.summary;
+                    if (validationCheck.summary.overallOutcome !== "VALID") {
+                        const reason = validationCheck.summary.blockingReason ??
+                            "Changes require review or failed validation.";
+                        validationPausedReason = reason;
+                        lastError = reason;
+                        await persistState();
+                        throw new gitService_1.NonRetryableSyncError(reason);
+                    }
+                }
+                validationPausedReason = undefined;
+                const result = await (0, gitService_1.syncFiles)(root, files);
+                consumeProcessedFiles(files);
+                for (const rel of validationCheck.targetPaths) {
+                    delete approvedValidations[rel];
+                }
+                latestValidation = undefined;
+                pendingPush = undefined;
+                addSyncHistoryEntry({
+                    branch: result.branch ?? "HEAD",
+                    commitHash: result.commitHash,
+                    message: result.message,
+                    status: "pushed",
+                    filesCount: result.files.length
+                });
+                await persistState();
+                vscode.window.showInformationMessage(`AutoPush: ${result.message}`);
+                output.appendLine(`Manual sync completed: ${result.message}`);
+            }
+        }
+        catch (error) {
+            if (error instanceof gitService_1.PushFailedError) {
+                pendingPush = error.pendingPush;
+                consumeProcessedFiles(files);
+                addSyncHistoryEntry({
+                    branch: error.pendingPush.branch,
+                    commitHash: error.pendingPush.commitHash,
+                    message: error.pendingPush.message,
+                    status: "failed",
+                    filesCount: error.files.length,
+                    error: error.pendingPush.lastError
+                });
+                await persistState();
+                output.appendLine(`ERROR: ${error.message}`);
+            }
+            else {
+                modifiedDuringSync.clear();
+            }
+            vscode.window.showErrorMessage(`AutoPush: ${String(error)}`);
+        }
+        finally {
+            isSyncing = false;
+            updateStatus();
+            dashboardPanel_1.DashboardPanel.refreshIfVisible();
+            drainQueuedSyncIfNeeded(root);
+        }
+    });
+    // Show current status.
+    const statusCommand = vscode.commands.registerCommand("autopush.showStatus", async () => {
+        if (repoCheckInFlight) {
+            await repoCheckInFlight;
+        }
+        if (!activeRoot) {
+            vscode.window.showInformationMessage("AutoPush: No project folder open.");
+            output.show(true);
+            return;
+        }
+        if (!isRepoValid) {
+            vscode.window.showInformationMessage("AutoPush: No Git repository detected.");
+            output.show(true);
+            return;
+        }
+        const enabled = getAutoSyncEnabled();
+        const pendingPushInfo = pendingPush
+            ? ` | Pending push: ${pendingPush.commitHash.slice(0, 7)} (${pendingPush.branch})` +
+                (pendingPush.blockedReason ? " [Blocked]" : "")
+            : "";
+        vscode.window.showInformationMessage(`AutoPush: ${enabled ? "Enabled" : "Disabled"} | ` +
+            `Pending files: ${pendingFiles.size}${pendingPushInfo}`);
+        output.show(true);
+    });
+    const folderWatcher = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        const nextFolder = vscode.workspace.workspaceFolders?.[0];
+        if (nextFolder?.uri.fsPath !== activeRoot) {
+            void attachWorkspaceFolder(nextFolder);
+        }
+    });
+    const configWatcher = vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration("autopush")) {
+            updateStatus();
+            dashboardPanel_1.DashboardPanel.refreshIfVisible();
+        }
+    });
+    context.subscriptions.push(openDashboardCommand, toggleCommand, syncCommand, statusCommand, folderWatcher, configWatcher, { dispose: disposeWorkspaceWatcher });
+    const initialFolder = vscode.workspace.workspaceFolders?.[0];
+    if (!initialFolder) {
+        updateStatus();
+        vscode.window.showInformationMessage("AutoPush: Open a project folder to get started.");
+    }
+    else {
+        void attachWorkspaceFolder(initialFolder);
+    }
+    output.appendLine("AutoPush activated.");
+}
+function deactivate() {
+    disposeWorkspaceWatcher();
+    dashboardPanel_1.DashboardPanel.disposeIfVisible();
+    isSyncing = false;
+    pendingSyncRequested = false;
+    activeFolder = undefined;
+    activeRoot = undefined;
+    activeRepoRoot = undefined;
+    isRepoValid = false;
+}
+//# sourceMappingURL=extension.js.map
