@@ -5,6 +5,10 @@
   "version": "0.2.0",
   "publisher": "Deva",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/devarajselvaraj8-boop/autopush.git"
+  },
   "icon": "images/icon.png",
   "engines": {
     "vscode": "^1.90.0"
