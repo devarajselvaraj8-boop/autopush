@@ -1084,14 +1084,86 @@ function getDashboardHtml(cspSource, nonce) {
             flex: 0 0 auto;
         }
 
+        .setup-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 10px;
+        }
+
+        .setup-item {
+            border: 1px solid var(--border-light);
+            border-radius: 6px;
+            padding: 8px 10px;
+            background: var(--subtle);
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            min-width: 0;
+        }
+
+        .setup-label {
+            font-size: 11px;
+            color: var(--muted);
+        }
+
+        .setup-val {
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--text);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .setup-val.ok {
+            color: var(--green);
+        }
+
+        .setup-val.warn {
+            color: var(--amber);
+        }
+
+        .setup-guide {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            border-top: 1px solid var(--border-light);
+            padding-top: 10px;
+        }
+
+        .setup-guide-note {
+            font-size: 12px;
+            color: var(--muted);
+            margin: 0;
+        }
+
+        .setup-commands {
+            margin: 0;
+            padding: 9px 11px;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            background: #fafbfc;
+            font-family: var(--mono);
+            font-size: 11px;
+            line-height: 1.5;
+            color: var(--text);
+            overflow-x: auto;
+        }
+
         @media (max-width: 820px) {
             .summary-grid,
             .main-grid {
                 grid-template-columns: minmax(0, 1fr);
             }
+            .setup-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
         }
 
         @media (max-width: 560px) {
+            .setup-grid {
+                grid-template-columns: minmax(0, 1fr);
+            }
             .topbar-inner {
                 padding: 9px 12px;
             }
@@ -1164,6 +1236,43 @@ function getDashboardHtml(cspSource, nonce) {
 
         <div id="feedbackBanner" class="banner info hidden"></div>
         <div id="alertBanner" class="banner warn hidden"></div>
+
+        <section id="setupCard" class="card">
+            <div class="card-head">
+                <h2 class="card-title">Repository Setup &amp; Activation</h2>
+                <div class="val-pills">
+                    <span id="setupStatusBadge" class="status-pill warn">
+                        <span class="dot"></span>
+                        <span id="setupStatusText">Setup Required</span>
+                    </span>
+                    <button id="btnVerifySetup" type="button" class="btn-sm">Verify Setup</button>
+                </div>
+            </div>
+            <div class="setup-grid">
+                <div class="setup-item">
+                    <span class="setup-label">Git repository</span>
+                    <span id="setupRepoVal" class="setup-val">—</span>
+                </div>
+                <div class="setup-item">
+                    <span class="setup-label">Initial commit</span>
+                    <span id="setupCommitVal" class="setup-val">—</span>
+                </div>
+                <div class="setup-item">
+                    <span class="setup-label">GitHub remote</span>
+                    <span id="setupRemoteVal" class="setup-val">—</span>
+                </div>
+                <div class="setup-item">
+                    <span class="setup-label">Upstream branch</span>
+                    <span id="setupUpstreamVal" class="setup-val">—</span>
+                </div>
+            </div>
+            <div id="setupGuide" class="setup-guide hidden">
+                <p id="setupGuideNote" class="setup-guide-note">
+                    Complete manual Git initialization, initial commit, remote configuration, and first push before enabling AutoPush. AutoPush manages only subsequent changes.
+                </p>
+                <pre id="setupCommands" class="setup-commands"></pre>
+            </div>
+        </section>
 
         <section class="summary-grid">
             <article class="card">
@@ -1335,6 +1444,17 @@ function getDashboardHtml(cspSource, nonce) {
         heroSubtitle: document.getElementById("heroSubtitle"),
         feedbackBanner: document.getElementById("feedbackBanner"),
         alertBanner: document.getElementById("alertBanner"),
+        setupCard: document.getElementById("setupCard"),
+        setupStatusBadge: document.getElementById("setupStatusBadge"),
+        setupStatusText: document.getElementById("setupStatusText"),
+        btnVerifySetup: document.getElementById("btnVerifySetup"),
+        setupRepoVal: document.getElementById("setupRepoVal"),
+        setupCommitVal: document.getElementById("setupCommitVal"),
+        setupRemoteVal: document.getElementById("setupRemoteVal"),
+        setupUpstreamVal: document.getElementById("setupUpstreamVal"),
+        setupGuide: document.getElementById("setupGuide"),
+        setupGuideNote: document.getElementById("setupGuideNote"),
+        setupCommands: document.getElementById("setupCommands"),
         summaryRepoName: document.getElementById("summaryRepoName"),
         summaryConnection: document.getElementById("summaryConnection"),
         summaryBranch: document.getElementById("summaryBranch"),
@@ -1464,7 +1584,77 @@ function getDashboardHtml(cspSource, nonce) {
             '<div class="banner-body">' + escapeHtml(shortText(message, 180)) + "</div>";
     }
 
+    function getSetupInfo() {
+        if (state && state.setup) {
+            return state.setup;
+        }
+        const g = (state && state.git) || {};
+        const ready = Boolean(state && state.hasWorkspace && g.isGitRepo && g.hasRemote && !g.detached);
+        return {
+            hasWorkspace: Boolean(state && state.hasWorkspace),
+            isGitRepo: Boolean(g.isGitRepo),
+            hasInitialCommit: ready,
+            hasRemote: Boolean(g.hasRemote),
+            remoteUrl: g.remoteUrl,
+            isGitHubRemote: Boolean(g.hasRemote),
+            branch: g.branch || "\u2014",
+            detached: Boolean(g.detached),
+            hasUpstream: ready,
+            upstreamBranch: ready && g.branch ? "origin/" + g.branch : undefined,
+            ready: ready,
+            statusLabel: ready ? "Ready" : "Setup Required",
+            missingSteps: [],
+            manualInstructions: []
+        };
+    }
+
+    function renderSetupCard() {
+        const setup = getSetupInfo();
+        const ready = Boolean(setup.ready && !setup.ambiguousReason);
+
+        el.setupStatusBadge.className = ready ? "status-pill ok" : "status-pill warn";
+        el.setupStatusText.textContent = setup.ambiguousReason
+            ? "Paused (Ambiguous)"
+            : ready
+                ? "Ready"
+                : "Setup Required";
+
+        el.setupRepoVal.className = "setup-val " + (setup.isGitRepo ? "ok" : "warn");
+        el.setupRepoVal.textContent = !setup.hasWorkspace
+            ? "No folder open"
+            : setup.isGitRepo
+                ? "Detected"
+                : "Not initialized";
+
+        el.setupCommitVal.className = "setup-val " + (setup.hasInitialCommit ? "ok" : "warn");
+        el.setupCommitVal.textContent = setup.hasInitialCommit ? "Present" : "Missing";
+
+        const hasValidGitHubRemote = Boolean(setup.hasRemote && setup.isGitHubRemote);
+        el.setupRemoteVal.className = "setup-val " + (hasValidGitHubRemote ? "ok" : "warn");
+        el.setupRemoteVal.textContent = !setup.hasRemote
+            ? "Not configured"
+            : !setup.isGitHubRemote
+                ? "Non-GitHub remote"
+                : (setup.remoteUrl || "Connected");
+        el.setupRemoteVal.title = setup.remoteUrl || "";
+
+        el.setupUpstreamVal.className = "setup-val " + (setup.hasUpstream ? "ok" : "warn");
+        el.setupUpstreamVal.textContent = setup.hasUpstream
+            ? (setup.upstreamBranch || "Tracking")
+            : (setup.detached ? "Detached HEAD" : "Not set");
+
+        const instructions = Array.isArray(setup.manualInstructions) ? setup.manualInstructions : [];
+        if (ready || instructions.length === 0) {
+            el.setupGuide.classList.add("hidden");
+            el.setupCommands.textContent = "";
+        } else {
+            el.setupGuide.classList.remove("hidden");
+            el.setupCommands.textContent = instructions.join("\n");
+        }
+    }
+
     function renderAlert() {
+        const setup = getSetupInfo();
         if (!state) {
             el.alertBanner.className = "banner warn hidden";
             el.alertBanner.innerHTML = "";
@@ -1472,17 +1662,18 @@ function getDashboardHtml(cspSource, nonce) {
         }
         if (!state.hasWorkspace) {
             el.alertBanner.className = "banner info";
-            el.alertBanner.innerHTML = '<div class="banner-body"><span class="banner-title">No workspace open</span>Open a Git project folder in VS Code to monitor and sync changes.</div>';
+            el.alertBanner.innerHTML = '<div class="banner-body"><span class="banner-title">No workspace open</span>Open a Git project folder in VS Code to begin manual Git setup.</div>';
             return;
         }
-        if (!state.git.isGitRepo) {
-            el.alertBanner.className = "banner warn";
-            el.alertBanner.innerHTML = '<div class="banner-body"><span class="banner-title">Not a Git repository</span>Initialize a Git repository and add a remote to enable AutoPush.</div>';
-            return;
-        }
-        if (state.git.hasConflicts) {
+        if (state.git.hasConflicts || setup.ambiguousReason) {
             el.alertBanner.className = "banner err";
-            el.alertBanner.innerHTML = '<div class="banner-body"><span class="banner-title">Merge conflicts detected</span>Resolve conflicts in VS Code before committing or pushing.</div>';
+            el.alertBanner.innerHTML = '<div class="banner-body"><span class="banner-title">Repository attention required</span>' +
+                escapeHtml(shortText(setup.ambiguousReason || "Resolve Git merge conflicts before committing or pushing.", 180)) + "</div>";
+            return;
+        }
+        if (!setup.ready) {
+            el.alertBanner.className = "banner warn hidden";
+            el.alertBanner.innerHTML = "";
             return;
         }
         if (state.pendingPush) {
@@ -1586,6 +1777,8 @@ function getDashboardHtml(cspSource, nonce) {
 
     function renderHeaderAndSummary() {
         const g = state.git;
+        const setup = getSetupInfo();
+        const ready = Boolean(setup.ready && !setup.ambiguousReason);
         const repoLabel = state.hasWorkspace ? (g.repoDisplayName || "Workspace") : "No workspace";
         const branchLabel = g.isGitRepo ? (g.branch || "HEAD") : "—";
 
@@ -1604,16 +1797,20 @@ function getDashboardHtml(cspSource, nonce) {
             el.summaryConnection.textContent = "No workspace";
         } else if (!g.isGitRepo) {
             el.remoteStatus.className = "status-pill warn";
-            el.remoteStatusText.textContent = "No Git repo";
+            el.remoteStatusText.textContent = "Setup Required";
             el.summaryConnection.textContent = "Not initialized";
-        } else if (g.hasRemote) {
-            el.remoteStatus.className = "status-pill ok";
-            el.remoteStatusText.textContent = "GitHub connected";
-            el.summaryConnection.textContent = "Connected";
-        } else {
+        } else if (!ready) {
             el.remoteStatus.className = "status-pill warn";
-            el.remoteStatusText.textContent = "No remote";
-            el.summaryConnection.textContent = "Local only";
+            el.remoteStatusText.textContent = "Setup Required";
+            el.summaryConnection.textContent = !setup.hasRemote
+                ? "Local only"
+                : !setup.isGitHubRemote
+                    ? "Non-GitHub remote"
+                    : "Upstream missing";
+        } else {
+            el.remoteStatus.className = "status-pill ok";
+            el.remoteStatusText.textContent = "Ready";
+            el.summaryConnection.textContent = "Connected";
         }
 
         el.totalChangedCount.textContent = String(g.counts.totalEligible);
@@ -1621,20 +1818,20 @@ function getDashboardHtml(cspSource, nonce) {
         el.addedCount.textContent = String(g.counts.added);
         el.deletedCount.textContent = String(g.counts.deleted);
 
-        el.toggleAutoSync.checked = Boolean(state.autoSync);
-        el.toggleAutoSync.disabled = !state.hasWorkspace || !g.isGitRepo;
+        el.toggleAutoSync.checked = Boolean(ready && state.autoSync);
+        el.toggleAutoSync.disabled = !ready;
 
         if (state.isSyncing) {
             el.autoSyncText.textContent = "Synchronizing changes…";
-        } else if (!state.hasWorkspace || !g.isGitRepo) {
-            el.autoSyncText.textContent = "Open a Git repository to watch files.";
+        } else if (!ready) {
+            el.autoSyncText.textContent = "Complete manual GitHub setup above before enabling AutoSync.";
         } else if (state.autoSync) {
             el.autoSyncText.textContent = "Watching " + branchLabel + " (" + state.debounceSeconds + "s debounce)";
         } else {
-            el.autoSyncText.textContent = "Paused. Use Sync Now or Commit & Push manually.";
+            el.autoSyncText.textContent = "Ready. Enable AutoSync or use Sync Now.";
         }
 
-        el.btnSyncNow.disabled = !state.hasWorkspace || !g.isGitRepo || state.isSyncing || g.hasConflicts || (g.counts.totalEligible === 0 && !state.pendingPush);
+        el.btnSyncNow.disabled = !ready || state.isSyncing || g.hasConflicts || (g.counts.totalEligible === 0 && !state.pendingPush);
         el.btnSyncNow.textContent = state.isSyncing ? "Syncing…" : "Sync Now";
 
         if (state.pendingPush) {
@@ -1719,10 +1916,12 @@ function getDashboardHtml(cspSource, nonce) {
             : "Ollama not detected — deterministic fallback messages will be used.";
 
         const selectedCount = getSelectedEligiblePaths().length;
+        const setup = getSetupInfo();
+        const setupOk = Boolean(setup.ready && !setup.ambiguousReason);
         const canAct = state.hasWorkspace && state.git.isGitRepo && !state.git.hasConflicts && !state.isSyncing;
 
         el.btnGenerate.disabled = !canAct || selectedCount === 0 || pendingAction === "generate";
-        el.btnCommitPush.disabled = !canAct || selectedCount === 0 || pendingAction === "commit";
+        el.btnCommitPush.disabled = !setupOk || !canAct || selectedCount === 0 || pendingAction === "commit";
         el.btnGenerateText.textContent = pendingAction === "generate" ? "Generating\u2026" : "Generate Message";
         el.btnCommitPushText.textContent = pendingAction === "commit" ? "Pushing\u2026" : "Commit & Push";
     }
@@ -1906,6 +2105,7 @@ function getDashboardHtml(cspSource, nonce) {
         if (!state) return;
         syncSelectedSet();
         renderHeaderAndSummary();
+        renderSetupCard();
         renderAlert();
         renderFileList();
         renderCommitCard();
@@ -1916,6 +2116,11 @@ function getDashboardHtml(cspSource, nonce) {
 
     // Event bindings
     el.btnRefresh.addEventListener("click", function () {
+        showFeedback("info", "");
+        vscode.postMessage({ type: "refresh" });
+    });
+
+    el.btnVerifySetup.addEventListener("click", function () {
         showFeedback("info", "");
         vscode.postMessage({ type: "refresh" });
     });

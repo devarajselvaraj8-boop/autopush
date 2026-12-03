@@ -31,5 +31,8 @@ jobs:
       - name: Compile extension
         run: npm run compile
 
+      - name: Run tests
+        run: npm test
+
       - name: Publish to Visual Studio Marketplace
         run: npx @vscode/vsce@latest publish --oidc

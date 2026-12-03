@@ -2,7 +2,7 @@
   "name": "autopush",
   "displayName": "AutoPush",
   "description": "Intelligent GitHub automation for VS Code",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "Deva",
   "license": "MIT",
   "repository": {

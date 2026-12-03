@@ -3,7 +3,8 @@ import { DashboardValidationSummary } from "./changeValidationService";
 import {
     DashboardGitSnapshot,
     DiffPreviewResult,
-    PendingPushInfo
+    PendingPushInfo,
+    RepositorySetupStatus
 } from "./gitService";
 
 export interface SyncHistoryEntry {
@@ -26,6 +27,7 @@ export interface DashboardPayload {
     lastError?: string;
     validationPausedReason?: string;
     pendingPush?: PendingPushInfo;
+    setup: RepositorySetupStatus;
     git: DashboardGitSnapshot;
     ollama: OllamaStatus;
     validation?: DashboardValidationSummary;

@@ -67,6 +67,25 @@ export interface RecentGitCommit {
     pushed: boolean;
 }
 
+export interface RepositorySetupStatus {
+    hasWorkspace: boolean;
+    isGitRepo: boolean;
+    hasInitialCommit: boolean;
+    hasRemote: boolean;
+    remoteName?: string;
+    remoteUrl?: string;
+    isGitHubRemote: boolean;
+    branch: string;
+    detached: boolean;
+    hasUpstream: boolean;
+    upstreamBranch?: string;
+    ambiguousReason?: string;
+    ready: boolean;
+    statusLabel: "Ready" | "Setup Required";
+    missingSteps: string[];
+    manualInstructions: string[];
+}
+
 export interface DashboardGitSnapshot {
     isGitRepo: boolean;
     repoRoot?: string;
@@ -290,6 +309,298 @@ async function refExists(repoRoot: string, ref: string): Promise<boolean> {
     return runGitExitZero(repoRoot, ["rev-parse", "--verify", "--quiet", ref]);
 }
 
+/**
+ * Validates that a configured remote URL points strictly to GitHub over HTTPS or SSH.
+ */
+export function isValidGitHubRemoteUrl(remoteUrl: string | undefined): boolean {
+    if (!remoteUrl) {
+        return false;
+    }
+    const trimmed = remoteUrl.trim();
+    if (!trimmed) {
+        return false;
+    }
+
+    // SCP-style SSH: git@github.com:owner/repo(.git)?
+    const scpMatch = trimmed.match(/^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/);
+    if (scpMatch) {
+        const owner = scpMatch[1];
+        const repo = scpMatch[2];
+        return owner !== "." && owner !== ".." && repo !== "." && repo !== "..";
+    }
+
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return false;
+    }
+
+    if (parsed.hostname.toLowerCase() !== "github.com") {
+        return false;
+    }
+    if (parsed.search || parsed.hash) {
+        return false;
+    }
+
+    if (parsed.protocol === "ssh:") {
+        if (parsed.username && parsed.username !== "git") {
+            return false;
+        }
+    } else if (parsed.protocol !== "https:") {
+        return false;
+    }
+
+    const segments = parsed.pathname.replace(/^\/+|\/+$/g, "").split("/");
+    if (segments.length !== 2) {
+        return false;
+    }
+    const [owner, rawRepo] = segments;
+    const repo = rawRepo.replace(/\.git$/i, "");
+    return Boolean(
+        owner &&
+        repo &&
+        owner !== "." &&
+        owner !== ".." &&
+        repo !== "." &&
+        repo !== ".." &&
+        /^[A-Za-z0-9_.-]+$/.test(owner) &&
+        /^[A-Za-z0-9_.-]+$/.test(repo)
+    );
+}
+
+function getConfiguredOriginUrl(
+    repoRoot: string,
+    originRemote?: { refs?: { push?: string; fetch?: string } }
+): string | undefined {
+    const res = spawnSync(
+        "git",
+        ["config", "--get", "remote.origin.url"],
+        { cwd: repoRoot, encoding: "utf8", windowsHide: true }
+    );
+    if (res.status === 0 && res.stdout.trim()) {
+        return res.stdout.trim();
+    }
+    return originRemote?.refs?.push || originRemote?.refs?.fetch;
+}
+
+function resolveUpstreamBranch(repoRoot: string): string | undefined {
+    const res = spawnSync(
+        "git",
+        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        { cwd: repoRoot, encoding: "utf8", windowsHide: true }
+    );
+    if (res.status !== 0) {
+        return undefined;
+    }
+    const upstream = (res.stdout || "").trim();
+    return upstream || undefined;
+}
+
+function resolveGitDir(repoRoot: string): string | undefined {
+    const dotGit = path.join(repoRoot, ".git");
+    try {
+        if (fs.statSync(dotGit).isDirectory()) {
+            return dotGit;
+        }
+    } catch {
+        // Fall through to git rev-parse for worktrees/submodules.
+    }
+    const res = spawnSync("git", ["rev-parse", "--git-dir"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        windowsHide: true
+    });
+    if (res.status !== 0 || !res.stdout) {
+        return undefined;
+    }
+    return path.resolve(repoRoot, res.stdout.trim());
+}
+
+function detectAmbiguousRepoState(repoRoot: string, status: StatusResult): string | undefined {
+    if (status.conflicted.length > 0) {
+        return "Git merge conflicts detected. Resolve conflicts manually first.";
+    }
+    if (status.detached) {
+        return "Detached HEAD detected. Checkout a branch first.";
+    }
+
+    const gitDir = resolveGitDir(repoRoot);
+    if (!gitDir) {
+        return undefined;
+    }
+
+    const markerChecks: Array<{ marker: string; label: string }> = [
+        { marker: "MERGE_HEAD", label: "merge" },
+        { marker: "REBASE_HEAD", label: "rebase" },
+        { marker: "rebase-merge", label: "rebase" },
+        { marker: "rebase-apply", label: "rebase" },
+        { marker: "CHERRY_PICK_HEAD", label: "cherry-pick" },
+        { marker: "REVERT_HEAD", label: "revert" }
+    ];
+
+    for (const check of markerChecks) {
+        if (fs.existsSync(path.join(gitDir, check.marker))) {
+            return `A Git ${check.label} is in progress. Complete or abort it manually first.`;
+        }
+    }
+
+    return undefined;
+}
+
+/**
+ * Verifies manual GitHub setup prerequisites without modifying the repository or remotes.
+ */
+export async function getRepositorySetupStatus(root: string): Promise<RepositorySetupStatus> {
+    if (!root) {
+        return {
+            hasWorkspace: false,
+            isGitRepo: false,
+            hasInitialCommit: false,
+            hasRemote: false,
+            isGitHubRemote: false,
+            branch: "—",
+            detached: false,
+            hasUpstream: false,
+            ready: false,
+            statusLabel: "Setup Required",
+            missingSteps: ["Open a project folder"],
+            manualInstructions: ["Open your project folder in VS Code to begin manual Git setup."]
+        };
+    }
+
+    if (!(await isGitRepository(root))) {
+        return {
+            hasWorkspace: true,
+            isGitRepo: false,
+            hasInitialCommit: false,
+            hasRemote: false,
+            isGitHubRemote: false,
+            branch: "—",
+            detached: false,
+            hasUpstream: false,
+            ready: false,
+            statusLabel: "Setup Required",
+            missingSteps: [
+                "Initialize Git repository",
+                "Create initial commit",
+                "Add GitHub remote",
+                "Perform initial manual push"
+            ],
+            manualInstructions: [
+                "git init",
+                "git branch -M main",
+                "git add README.md",
+                "git commit -m \"Initial commit\"",
+                "git remote add origin https://github.com/<username>/<repo>.git",
+                "git push -u origin main"
+            ]
+        };
+    }
+
+    const repoRoot = await resolveRepoRoot(root);
+    const git = simpleGit(repoRoot);
+    const status = await git.status();
+    const remotes = await git.getRemotes(true);
+    const origin = remotes.find(item => item.name === "origin");
+    const remoteUrl = origin ? getConfiguredOriginUrl(repoRoot, origin) : undefined;
+    const hasRemote = Boolean(origin && remoteUrl);
+    const isGitHubRemote = isValidGitHubRemoteUrl(remoteUrl);
+    const branch = status.current || (status.detached ? "HEAD (detached)" : "main");
+    const hasInitialCommit = await refExists(repoRoot, "HEAD");
+    const upstreamBranch = !status.detached ? resolveUpstreamBranch(repoRoot) : undefined;
+    const hasUpstream = Boolean(!status.detached && upstreamBranch);
+    const ambiguousReason = detectAmbiguousRepoState(repoRoot, status);
+
+    const missingSteps: string[] = [];
+    const manualInstructions: string[] = [];
+
+    if (!hasInitialCommit) {
+        missingSteps.push("Create initial commit");
+        manualInstructions.push("git add <initial-files>", "git commit -m \"Initial commit\"");
+    }
+    if (!hasRemote) {
+        missingSteps.push("Configure GitHub 'origin' remote");
+        manualInstructions.push("git remote add origin https://github.com/<username>/<repo>.git");
+    } else if (!isGitHubRemote) {
+        missingSteps.push("Use a GitHub HTTPS or SSH URL for 'origin'");
+        manualInstructions.push("git remote set-url origin https://github.com/<username>/<repo>.git");
+    }
+    if (status.detached) {
+        missingSteps.push("Checkout a local branch");
+        manualInstructions.push("git checkout -b main");
+    } else if (!hasUpstream) {
+        missingSteps.push(`Push branch '${branch}' with upstream tracking`);
+        manualInstructions.push(`git push -u origin ${branch}`);
+    }
+
+    const ready = Boolean(
+        hasInitialCommit &&
+        hasRemote &&
+        isGitHubRemote &&
+        !status.detached &&
+        hasUpstream
+    );
+
+    return {
+        hasWorkspace: true,
+        isGitRepo: true,
+        hasInitialCommit,
+        hasRemote,
+        remoteName: origin?.name,
+        remoteUrl,
+        isGitHubRemote,
+        branch,
+        detached: status.detached,
+        hasUpstream,
+        upstreamBranch,
+        ambiguousReason,
+        ready,
+        statusLabel: ready ? "Ready" : "Setup Required",
+        missingSteps,
+        manualInstructions
+    };
+}
+
+/**
+ * Throws a NonRetryableSyncError if any manual setup prerequisite or ambiguous state prevents AutoPush.
+ */
+export async function assertRepositoryReadyForAutoPush(root: string): Promise<RepositorySetupStatus> {
+    const setup = await getRepositorySetupStatus(root);
+
+    if (!setup.hasWorkspace) {
+        throw new NonRetryableSyncError("Open a project folder to get started.");
+    }
+    if (!setup.isGitRepo) {
+        throw new NonRetryableSyncError(
+            "Workspace is not a Git repository. Run 'git init', create an initial commit, and push manually first."
+        );
+    }
+    if (!setup.hasRemote) {
+        throw new NonRetryableSyncError("No origin remote configured.");
+    }
+    if (!setup.isGitHubRemote) {
+        throw new NonRetryableSyncError(
+            "Origin remote must point to a GitHub HTTPS or SSH repository (https://github.com/... or git@github.com:...). Non-GitHub remotes cannot activate AutoPush."
+        );
+    }
+    if (!setup.hasInitialCommit) {
+        throw new NonRetryableSyncError(
+            "Manual setup required: create your initial commit and perform your first push ('git push -u origin <branch>') before enabling AutoPush."
+        );
+    }
+    if (setup.ambiguousReason) {
+        throw new NonRetryableSyncError(setup.ambiguousReason);
+    }
+    if (!setup.hasUpstream) {
+        throw new NonRetryableSyncError(
+            `Manual setup required: push '${setup.branch}' with upstream tracking ('git push -u origin ${setup.branch}') first.`
+        );
+    }
+
+    return setup;
+}
+
 async function isAncestor(
     repoRoot: string,
     ancestor: string,
@@ -435,9 +746,14 @@ export async function getUnstagedFiles(
     root: string
 ): Promise<string[]> {
 
+    const setup = await assertRepositoryReadyForAutoPush(root);
     const repoRoot = await resolveRepoRoot(root);
     const git = simpleGit(repoRoot);
     const status = await git.status();
+
+    if (setup.ambiguousReason) {
+        throw new NonRetryableSyncError(setup.ambiguousReason);
+    }
 
     if (status.conflicted.length > 0) {
         throw new NonRetryableSyncError("Resolve Git merge conflicts first.");
@@ -486,6 +802,11 @@ export async function syncFiles(
         throw new NonRetryableSyncError("Git conflicts detected. Resolve them first.");
     }
 
+    const ambiguousReason = detectAmbiguousRepoState(repoRoot, initialStatus);
+    if (ambiguousReason) {
+        throw new NonRetryableSyncError(ambiguousReason);
+    }
+
     const preStagedPaths = listStagedRelativePaths(repoRoot, initialStatus);
     if (preStagedPaths.some(p => isSensitivePath(p))) {
         throw new NonRetryableSyncError(
@@ -507,10 +828,29 @@ export async function syncFiles(
         throw new NonRetryableSyncError("No origin remote configured.");
     }
 
+    const remoteUrl = getConfiguredOriginUrl(repoRoot, remote);
+    if (!isValidGitHubRemoteUrl(remoteUrl)) {
+        throw new NonRetryableSyncError(
+            "Origin remote must point to a GitHub HTTPS or SSH repository. Non-GitHub remotes are rejected."
+        );
+    }
+
     const branch = initialStatus.current;
 
     if (!branch) {
         throw new NonRetryableSyncError("Unable to detect current Git branch.");
+    }
+
+    if (!(await refExists(repoRoot, "HEAD"))) {
+        throw new NonRetryableSyncError(
+            "Initial commit required. Create your first commit and push manually before using AutoPush."
+        );
+    }
+
+    if (!resolveUpstreamBranch(repoRoot)) {
+        throw new NonRetryableSyncError(
+            `Upstream tracking branch not configured. Run 'git push -u origin ${branch}' manually first.`
+        );
     }
 
     const paths = filterActionablePaths(repoRoot, initialStatus, absolutePaths);
@@ -562,10 +902,9 @@ export async function syncFiles(
     const commitHash = (await git.revparse(["HEAD"])).trim();
 
     try {
-        // No force push. Git rejects non-fast-forward updates.
+        // Never force push or perform initial upstream push; require existing upstream tracking.
         await git.raw([
             "push",
-            "--set-upstream",
             "origin",
             branch
         ]);
@@ -651,6 +990,15 @@ export async function retryPendingPush(
         };
     }
 
+    const remoteUrl = getConfiguredOriginUrl(repoRoot, origin);
+    if (!isValidGitHubRemoteUrl(remoteUrl)) {
+        return {
+            status: "blocked",
+            failureKind: "missing-remote",
+            reason: "Origin remote must point to a GitHub HTTPS or SSH repository."
+        };
+    }
+
     const remoteRef = `refs/remotes/origin/${pending.branch}`;
 
     if (status.current !== pending.branch) {
@@ -725,7 +1073,6 @@ export async function retryPendingPush(
     try {
         await git.raw([
             "push",
-            "--set-upstream",
             "origin",
             pending.branch
         ]);
@@ -847,7 +1194,7 @@ export async function getDashboardSnapshot(root: string): Promise<DashboardGitSn
     const status = await git.status();
     const remotes = await git.getRemotes(true);
     const origin = remotes.find(item => item.name === "origin");
-    const remoteUrl = origin?.refs?.push || origin?.refs?.fetch;
+    const remoteUrl = origin ? getConfiguredOriginUrl(repoRoot, origin) : undefined;
     const branch = status.current || (status.detached ? "HEAD (detached)" : "unknown");
 
     const fileEntries = new Map<string, DashboardFileEntry>();

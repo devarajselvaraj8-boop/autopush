@@ -7,6 +7,9 @@ import {
     retryPendingPush,
     unstageAllChanges,
     resolveValidationBatch,
+    getRepositorySetupStatus,
+    assertRepositoryReadyForAutoPush,
+    RepositorySetupStatus,
     isGitRepository,
     resolveRepoRoot,
     getDashboardSnapshot,
@@ -53,6 +56,7 @@ let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 let drainTimer: ReturnType<typeof setTimeout> | undefined;
 let dashboardRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+let setupRecheckTimer: ReturnType<typeof setTimeout> | undefined;
 let isSyncing = false;
 let pendingSyncRequested = false;
 
@@ -70,6 +74,7 @@ let activeFolder: vscode.WorkspaceFolder | undefined;
 let activeRoot: string | undefined;
 let activeRepoRoot: string | undefined;
 let isRepoValid = false;
+let isSetupReady = false;
 let repoCheckInFlight: Promise<void> | undefined;
 let activeWatcher: vscode.FileSystemWatcher | undefined;
 
@@ -133,6 +138,46 @@ function clearDashboardRefreshTimer() {
         clearTimeout(dashboardRefreshTimer);
         dashboardRefreshTimer = undefined;
     }
+}
+
+function clearSetupRecheckTimer() {
+    if (setupRecheckTimer) {
+        clearTimeout(setupRecheckTimer);
+        setupRecheckTimer = undefined;
+    }
+}
+
+function scheduleSetupRecheck(root: string) {
+    clearSetupRecheckTimer();
+    setupRecheckTimer = setTimeout(async () => {
+        setupRecheckTimer = undefined;
+        if (activeRoot !== root) {
+            return;
+        }
+        try {
+            const setup = await getRepositorySetupStatus(root);
+            if (activeRoot !== root) {
+                return;
+            }
+            const prevValid = isRepoValid;
+            const prevReady = isSetupReady;
+            isRepoValid = setup.isGitRepo;
+            isSetupReady = setup.ready && !setup.ambiguousReason;
+            if (setup.isGitRepo && !activeRepoRoot) {
+                try {
+                    activeRepoRoot = await resolveRepoRoot(root);
+                } catch {
+                    // Ignore transient rev-parse failures.
+                }
+            }
+            if (prevValid !== isRepoValid || prevReady !== isSetupReady) {
+                updateStatus();
+            }
+            DashboardPanel.refreshIfVisible();
+        } catch {
+            // Keep existing state cleanly on transient check errors.
+        }
+    }, 250);
 }
 
 function scheduleDashboardRefresh() {
@@ -336,6 +381,16 @@ function updateStatus() {
         return;
     }
 
+    if (!isSetupReady) {
+        statusBar.text = "$(tools) AutoPush: Setup Required";
+        statusBar.tooltip =
+            "Complete manual Git setup (initial commit, remote, and first push) before enabling AutoPush";
+        statusBar.backgroundColor = new vscode.ThemeColor(
+            "statusBarItem.warningBackground"
+        );
+        return;
+    }
+
     if (isSyncing) {
         statusBar.text = "$(sync~spin) AutoPush: Syncing";
         statusBar.tooltip = "Synchronizing changes with GitHub";
@@ -454,12 +509,13 @@ function drainQueuedSyncIfNeeded(root: string) {
         pendingFiles.size > 0 &&
         getAutoSyncEnabled() &&
         activeRoot === root &&
-        isRepoValid
+        isRepoValid &&
+        isSetupReady
     ) {
         pendingSyncRequested = false;
         drainTimer = setTimeout(() => {
             drainTimer = undefined;
-            if (activeRoot === root) {
+            if (activeRoot === root && isSetupReady) {
                 void automaticSync(root);
             }
         }, 25);
@@ -475,6 +531,7 @@ async function runPendingPushRetry(
         !pendingPush ||
         activeRoot !== root ||
         !isRepoValid ||
+        !isSetupReady ||
         !getAutoSyncEnabled()
     ) {
         return false;
@@ -564,14 +621,26 @@ async function runPendingPushRetry(
 }
 
 async function automaticSync(root: string) {
-    if (isSyncing || activeRoot !== root || !isRepoValid) {
-        if (isSyncing) {
+    if (isSyncing || activeRoot !== root || !isRepoValid || !isSetupReady) {
+        if (isSyncing && isSetupReady) {
             pendingSyncRequested = true;
         }
         return;
     }
 
     if (!getAutoSyncEnabled()) {
+        return;
+    }
+
+    const setupCheck = await getRepositorySetupStatus(root);
+    isRepoValid = setupCheck.isGitRepo;
+    isSetupReady = setupCheck.ready && !setupCheck.ambiguousReason;
+    if (!setupCheck.ready || setupCheck.ambiguousReason) {
+        const pauseMsg = setupCheck.ambiguousReason ??
+            `Setup required: ${setupCheck.missingSteps.join(", ") || "complete manual GitHub setup first."}`;
+        output.appendLine(`Automatic sync paused: ${pauseMsg}`);
+        updateStatus();
+        DashboardPanel.refreshIfVisible();
         return;
     }
 
@@ -749,6 +818,7 @@ function disposeWorkspaceWatcher() {
     clearRetryTimer();
     clearDrainTimer();
     clearDashboardRefreshTimer();
+    clearSetupRecheckTimer();
     if (activeWatcher) {
         activeWatcher.dispose();
         activeWatcher = undefined;
@@ -764,6 +834,7 @@ async function attachWorkspaceFolder(folder: vscode.WorkspaceFolder | undefined)
     activeRoot = folder?.uri.fsPath;
     activeRepoRoot = undefined;
     isRepoValid = false;
+    isSetupReady = false;
 
     if (!folder || !activeRoot) {
         pendingFiles.clear();
@@ -788,7 +859,7 @@ async function attachWorkspaceFolder(folder: vscode.WorkspaceFolder | undefined)
     activeWatcher = watcher;
 
     const handleFileEvent = (uri: vscode.Uri) => {
-        if (activeRoot !== root || !isRepoValid) {
+        if (activeRoot !== root) {
             return;
         }
 
@@ -804,9 +875,19 @@ async function attachWorkspaceFolder(folder: vscode.WorkspaceFolder | undefined)
             return;
         }
 
-        // Refresh dashboard view on workspace file edits even when autoSync is OFF.
+        // Re-check manual setup readiness when users run git init, commit, remote, or push commands.
+        if (/^\.git\/(?:HEAD|config|refs(?:\/|$)|MERGE_HEAD|REBASE_HEAD)/i.test(relative)) {
+            scheduleSetupRecheck(root);
+            return;
+        }
+
+        // Refresh dashboard view on workspace file edits even when setup is incomplete or autoSync is OFF.
         if (!/^\.git(?:\/|$)/.test(relative)) {
             scheduleDashboardRefresh();
+        }
+
+        if (!isRepoValid || !isSetupReady) {
+            return;
         }
 
         if (isIgnored(relative)) {
@@ -857,9 +938,9 @@ async function attachWorkspaceFolder(folder: vscode.WorkspaceFolder | undefined)
     watcher.onDidDelete(onFileEvent);
 
     const checkPromise = (async () => {
-        const valid = await isGitRepository(root);
+        const setup = await getRepositorySetupStatus(root);
         let resolvedRepo: string | undefined;
-        if (valid) {
+        if (setup.isGitRepo) {
             try {
                 resolvedRepo = await resolveRepoRoot(root);
             } catch {
@@ -869,8 +950,14 @@ async function attachWorkspaceFolder(folder: vscode.WorkspaceFolder | undefined)
         if (activeRoot !== root) {
             return;
         }
-        isRepoValid = Boolean(valid && resolvedRepo);
+        isRepoValid = Boolean(setup.isGitRepo && resolvedRepo);
+        isSetupReady = Boolean(isRepoValid && setup.ready && !setup.ambiguousReason);
         activeRepoRoot = resolvedRepo;
+        if (isRepoValid && !isSetupReady) {
+            output.appendLine(
+                `Manual GitHub setup required: ${setup.missingSteps.join("; ")}`
+            );
+        }
     })();
 
     repoCheckInFlight = checkPromise;
@@ -885,6 +972,10 @@ async function attachWorkspaceFolder(folder: vscode.WorkspaceFolder | undefined)
 
     if (!isRepoValid) {
         output.appendLine(`Workspace '${root}' is not a Git repository.`);
+        return;
+    }
+
+    if (!isSetupReady) {
         return;
     }
 
@@ -907,8 +998,14 @@ async function attachWorkspaceFolder(folder: vscode.WorkspaceFolder | undefined)
 }
 
 async function applyAutoSyncSetting(enabled: boolean): Promise<void> {
-    if (!vscode.workspace.workspaceFolders?.length) {
+    if (!vscode.workspace.workspaceFolders?.length || !activeRoot) {
         throw new Error("Open a project folder to change AutoPush settings.");
+    }
+
+    if (enabled) {
+        const setup = await assertRepositoryReadyForAutoPush(activeRoot);
+        isRepoValid = setup.isGitRepo;
+        isSetupReady = setup.ready && !setup.ambiguousReason;
     }
 
     const settings = vscode.workspace.getConfiguration("autopush");
@@ -928,7 +1025,7 @@ async function applyAutoSyncSetting(enabled: boolean): Promise<void> {
     updateStatus();
     DashboardPanel.refreshIfVisible();
 
-    if (enabled && activeRoot && isRepoValid && pendingPush && !pendingPush.blockedReason) {
+    if (enabled && activeRoot && isRepoValid && isSetupReady && pendingPush && !pendingPush.blockedReason) {
         void runPendingPushRetry(activeRoot, false);
     }
 }
@@ -998,10 +1095,16 @@ async function syncSelectedOrAll(
 
     if (!(await isGitRepository(root))) {
         isRepoValid = false;
+        isSetupReady = false;
         updateStatus();
         throw new Error("This workspace is not a Git repository.");
     }
     isRepoValid = true;
+
+    if (files.length > 0 || includeStaged) {
+        const setup = await assertRepositoryReadyForAutoPush(root);
+        isSetupReady = setup.ready && !setup.ambiguousReason;
+    }
 
     if (isSyncing) {
         throw new Error("AutoPush is already synchronizing.");
@@ -1098,10 +1201,14 @@ function createDashboardController(): DashboardController {
             if (repoCheckInFlight) {
                 await repoCheckInFlight;
             }
-            const [gitSnapshot, ollamaStatus] = await Promise.all([
+            const [setupStatus, gitSnapshot, ollamaStatus] = await Promise.all([
+                getRepositorySetupStatus(activeRoot ?? ""),
                 getDashboardSnapshot(activeRoot ?? ""),
                 getOllamaStatus()
             ]);
+
+            isRepoValid = setupStatus.isGitRepo;
+            isSetupReady = setupStatus.ready && !setupStatus.ambiguousReason;
 
             if (lastError) {
                 if (!gitSnapshot.hasUnrelatedStaged && /staged/i.test(lastError)) {
@@ -1113,11 +1220,14 @@ function createDashboardController(): DashboardController {
                 } else if (gitSnapshot.hasRemote && /No origin remote/i.test(lastError)) {
                     lastError = undefined;
                     void persistState();
+                } else if (setupStatus.ready && /setup required|initial commit|upstream tracking/i.test(lastError)) {
+                    lastError = undefined;
+                    void persistState();
                 }
             }
 
             let validation: DashboardValidationSummary | undefined;
-            if (activeRoot && gitSnapshot.isGitRepo) {
+            if (activeRoot && gitSnapshot.isGitRepo && !isSyncing) {
                 try {
                     const check = await runBatchValidation(activeRoot);
                     validation = check.summary;
@@ -1137,20 +1247,24 @@ function createDashboardController(): DashboardController {
                     validation = latestValidation;
                 }
             } else {
-                latestValidation = undefined;
-                validationPausedReason = undefined;
+                if (!gitSnapshot.isGitRepo) {
+                    latestValidation = undefined;
+                    validationPausedReason = undefined;
+                }
+                validation = latestValidation;
             }
 
             const config = vscode.workspace.getConfiguration("autopush");
             return {
                 hasWorkspace: Boolean(activeRoot),
-                autoSync: getAutoSyncEnabled(),
+                autoSync: Boolean(isSetupReady && getAutoSyncEnabled()),
                 debounceSeconds: config.get<number>("debounceSeconds", 10),
                 isSyncing,
                 lastSyncAt,
                 lastError,
                 validationPausedReason,
                 pendingPush,
+                setup: setupStatus,
                 git: gitSnapshot,
                 ollama: ollamaStatus,
                 validation,
@@ -1379,11 +1493,15 @@ export function activate(
             }
 
             const current = getAutoSyncEnabled();
-            await applyAutoSyncSetting(!current);
-
-            vscode.window.showInformationMessage(
-                `AutoPush ${!current ? "enabled" : "disabled"}.`
-            );
+            try {
+                await applyAutoSyncSetting(!current);
+                vscode.window.showInformationMessage(
+                    `AutoPush ${!current ? "enabled" : "disabled"}.`
+                );
+            } catch (error) {
+                const msg = error instanceof Error ? error.message : String(error);
+                vscode.window.showWarningMessage(`AutoPush: ${msg}`);
+            }
         }
     );
 
@@ -1575,9 +1693,14 @@ export function activate(
                 return;
             }
 
-            if (!isRepoValid) {
+            const setup = await getRepositorySetupStatus(activeRoot);
+            isRepoValid = setup.isGitRepo;
+            isSetupReady = setup.ready && !setup.ambiguousReason;
+            updateStatus();
+
+            if (!setup.ready) {
                 vscode.window.showInformationMessage(
-                    "AutoPush: No Git repository detected."
+                    `AutoPush: Setup Required (${setup.missingSteps.join(", ")}).`
                 );
                 output.show(true);
                 return;
@@ -1644,4 +1767,5 @@ export function deactivate() {
     activeRoot = undefined;
     activeRepoRoot = undefined;
     isRepoValid = false;
+    isSetupReady = false;
 }

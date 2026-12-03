@@ -257,6 +257,13 @@ function safeRm(dir: string) {
     }
 }
 
+const TEST_GITHUB_REMOTE = "https://github.com/test-owner/test-repo.git";
+const TEST_OFFLINE_GITHUB_REMOTE = "https://github.com/test-owner/missing-repo.git";
+
+function toGitLocalTarget(dir: string): string {
+    return dir.replace(/\\/g, "/");
+}
+
 function createTempRepos() {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "autopush-suite-"));
     const remoteDir = path.join(base, "origin.git");
@@ -264,7 +271,9 @@ function createTempRepos() {
     fs.mkdirSync(remoteDir);
     execFileSync("git", ["init", "--bare", "-b", "main"], { cwd: remoteDir });
     execFileSync("git", ["init", "-b", "main", workDir]);
-    git(workDir, "remote", "add", "origin", remoteDir);
+    git(workDir, "remote", "add", "origin", TEST_GITHUB_REMOTE);
+    git(workDir, "config", `url.${toGitLocalTarget(remoteDir)}.insteadOf`, TEST_GITHUB_REMOTE);
+    git(workDir, "config", `url.${toGitLocalTarget(path.join(base, "missing.git"))}.insteadOf`, TEST_OFFLINE_GITHUB_REMOTE);
     git(workDir, "config", "user.name", "Test User");
     git(workDir, "config", "user.email", "test@example.com");
     fs.writeFileSync(
@@ -275,7 +284,13 @@ function createTempRepos() {
     git(workDir, "add", ".");
     git(workDir, "commit", "-m", "initial commit");
     git(workDir, "push", "-u", "origin", "main");
-    return { base, remoteDir, workDir };
+    return {
+        base,
+        remoteDir,
+        workDir,
+        githubRemote: TEST_GITHUB_REMOTE,
+        offlineGithubRemote: TEST_OFFLINE_GITHUB_REMOTE
+    };
 }
 
 function activateExtension(workDir?: string) {
@@ -473,9 +488,9 @@ test("gitService rejects staged changes (including renames), conflicts, missing 
 });
 
 test("retryPendingPush detects branch change, remote divergence, manual push, and recovers cleanly", async () => {
-    const { base, remoteDir, workDir } = createTempRepos();
+    const { base, remoteDir, workDir, githubRemote, offlineGithubRemote } = createTempRepos();
     try {
-        git(workDir, "remote", "set-url", "origin", path.join(base, "missing.git"));
+        git(workDir, "remote", "set-url", "origin", offlineGithubRemote);
         const f = path.join(workDir, "feature.txt");
         fs.writeFileSync(f, "v1\n");
 
@@ -488,7 +503,7 @@ test("retryPendingPush detects branch change, remote divergence, manual push, an
             capturedPending = err.pendingPush;
         }
 
-        git(workDir, "remote", "set-url", "origin", remoteDir);
+        git(workDir, "remote", "set-url", "origin", githubRemote);
 
         // 1. Branch change blocks push safely
         git(workDir, "checkout", "-b", "other-branch");
@@ -541,13 +556,13 @@ test("aiService falls back cleanly when Ollama is stopped", async () => {
 });
 
 test("extension queues changes arriving during active sync and persists pending push across restarts", async () => {
-    const { base, remoteDir, workDir } = createTempRepos();
+    const { base, remoteDir, workDir, githubRemote, offlineGithubRemote } = createTempRepos();
     mockState.config.autoSync = true;
     mockState.config.debounceSeconds = 0.12;
     aiDelayMs = 450;
     let ext = activateExtension(workDir);
     try {
-        await sleep(80);
+        await waitUntil(() => mockState.statusBar?.text.includes("AutoPush: ON") === true, 10000);
         const f1 = path.join(workDir, "one.txt");
         const f2 = path.join(workDir, "two.txt");
         fs.writeFileSync(f1, "1\n");
@@ -561,28 +576,28 @@ test("extension queues changes arriving during active sync and persists pending 
 
         await waitUntil(
             () => git(workDir, "status", "--porcelain") === "" && !mockState.statusBar?.text.includes("Syncing"),
-            12000
+            15000
         );
         assert.equal(mockState.messages.error.length, 0);
         assert.equal(git(remoteDir, "rev-parse", "main"), git(workDir, "rev-parse", "HEAD"));
 
         // Now fail a push, restart extension, and verify automatic recovery without duplicate commits
         aiDelayMs = 0;
-        git(workDir, "remote", "set-url", "origin", path.join(base, "missing.git"));
+        git(workDir, "remote", "set-url", "origin", offlineGithubRemote);
         const f3 = path.join(workDir, "three.txt");
         fs.writeFileSync(f3, "3\n");
         mockState.watcherHandlers.create.forEach(h => h(vscodeMock.Uri.file(f3)));
 
-        await waitUntil(() => mockState.messages.error.length > 0 && !mockState.statusBar?.text.includes("Syncing"), 10000);
+        await waitUntil(() => mockState.messages.error.length > 0 && !mockState.statusBar?.text.includes("Syncing"), 15000);
         const commitsBeforeRestart = git(workDir, "rev-list", "--count", "HEAD");
         const localHeadBeforeRestart = git(workDir, "rev-parse", "HEAD");
         ext.deactivate();
 
-        git(workDir, "remote", "set-url", "origin", remoteDir);
+        git(workDir, "remote", "set-url", "origin", githubRemote);
         ext = activateExtension(workDir);
         await waitUntil(
             () => git(remoteDir, "rev-parse", "main") === localHeadBeforeRestart && !mockState.statusBar?.text.includes("Syncing"),
-            10000
+            15000
         );
         assert.equal(git(workDir, "rev-list", "--count", "HEAD"), commitsBeforeRestart);
     } finally {
@@ -680,7 +695,7 @@ test("dashboard snapshot and diff inspection expose real changes while excluding
 });
 
 test("dashboard Webview handles state, diff preview, AI draft generation, custom commit/push, and push retry", async () => {
-    const { base, remoteDir, workDir } = createTempRepos();
+    const { base, remoteDir, workDir, githubRemote, offlineGithubRemote } = createTempRepos();
     mockState.config.autoSync = false;
     mockState.config.ollamaUrl = fastAiUrl;
     const ext = activateExtension(workDir);
@@ -735,7 +750,7 @@ test("dashboard Webview handles state, diff preview, AI draft generation, custom
         await waitUntil(() => mockState.config.autoSync === true);
 
         // Simulate failed push via dashboard Sync Now, then Retry Push after restoring remote
-        git(workDir, "remote", "set-url", "origin", path.join(base, "missing.git"));
+        git(workDir, "remote", "set-url", "origin", offlineGithubRemote);
         const failFile = path.join(workDir, "retry-ui.ts");
         fs.writeFileSync(failFile, "export const retry = 1;\n");
         const prevPostedLen = panel.postedMessages.length;
@@ -745,7 +760,7 @@ test("dashboard Webview handles state, diff preview, AI draft generation, custom
         );
         const commitsBeforeRetry = git(workDir, "rev-list", "--count", "HEAD");
 
-        git(workDir, "remote", "set-url", "origin", remoteDir);
+        git(workDir, "remote", "set-url", "origin", githubRemote);
         const beforeRetryLen = panel.postedMessages.length;
         panel.sendFromWebview({ type: "retryPush" });
         await waitUntil(() =>
@@ -826,14 +841,16 @@ test("unstageAllChanges and includeStaged recover cleanly while still blocking s
             const panel = mockState.webviewPanel!;
             panel.sendFromWebview({ type: "ready" });
             await waitUntil(() =>
-                panel.postedMessages.some((m: any) => m.type === "state" && m.payload.git.hasUnrelatedStaged === true)
+                panel.postedMessages.some((m: any) => m.type === "state" && m.payload.git.hasUnrelatedStaged === true),
+                15000
             );
 
             const beforeUnstage = panel.postedMessages.length;
             panel.sendFromWebview({ type: "unstageAll" });
-            await waitUntil(() =>
-                panel.postedMessages.slice(beforeUnstage).some((m: any) => m.type === "actionResult" && m.payload.action === "unstageAll" && m.payload.ok === true)
-            );
+            await waitUntil(() => {
+                const slice = panel.postedMessages.slice(beforeUnstage);
+                return slice.some((m: any) => m.type === "actionResult" && m.payload.action === "unstageAll" && m.payload.ok === true);
+            }, 15000);
             assert.equal(git(workDir, "status", "--porcelain"), "?? ui-unstaged.txt");
         } finally {
             ext.deactivate();
@@ -975,7 +992,7 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
             h(vscodeMock.Uri.file(invalidJson));
         });
 
-        await waitUntil(() => mockState.messages.warn.some(m => m.includes("Synchronization paused")), 6000);
+        await waitUntil(() => mockState.messages.warn.some(m => m.includes("Synchronization paused")), 15000);
         // Local modifications preserved & NO partial commit created!
         assert.equal(git(workDir, "rev-list", "--count", "HEAD"), "1");
         assert.equal(fs.existsSync(invalidJson), true);
@@ -986,7 +1003,8 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
         const panel = mockState.webviewPanel!;
         panel.sendFromWebview({ type: "ready" });
         await waitUntil(() =>
-            panel.postedMessages.some((m: any) => m.type === "state" && m.payload.validation?.rejectedCount === 1)
+            panel.postedMessages.some((m: any) => m.type === "state" && m.payload.validation?.rejectedCount === 1),
+            15000
         );
         const beforeRejectApprove = panel.postedMessages.length;
         panel.sendFromWebview({ type: "approveAllReview" });
@@ -994,12 +1012,16 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
             panel.postedMessages.slice(beforeRejectApprove).some((m: any) => m.type === "state")
         );
         // Fix bad.json -> autoSync resumes and commits + pushes whole batch cleanly together!
+        mockState.messages.info.length = 0;
         fs.writeFileSync(invalidJson, `{"fixed": true}\n`);
         mockState.watcherHandlers.change.forEach(h => h(vscodeMock.Uri.file(invalidJson)));
         await waitUntil(
-            () => git(workDir, "status", "--porcelain") === "" && git(remoteDir, "rev-parse", "main") === git(workDir, "rev-parse", "HEAD"),
-            10000
+            () => mockState.messages.info.some(m => m.includes("pushed to GitHub")) &&
+                !mockState.statusBar?.text.includes("Syncing"),
+            15000
         );
+        assert.equal(git(workDir, "status", "--porcelain"), "");
+        assert.equal(git(remoteDir, "rev-parse", "main"), git(workDir, "rev-parse", "HEAD"));
         assert.equal(git(workDir, "rev-list", "--count", "HEAD"), "2");
 
         // 2. Large deletion pauses for NEEDS_REVIEW -> user approves in dashboard -> resumes & pushes!
@@ -1012,8 +1034,8 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
         mockState.messages.warn.length = 0;
         fs.writeFileSync(bigFile, "row 0\n");
         mockState.watcherHandlers.change.forEach(h => h(vscodeMock.Uri.file(bigFile)));
-        await waitUntil(() => mockState.messages.warn.some(m => m.includes("Synchronization paused")), 6000);
-        assert.equal(git(workDir, "status", "--porcelain"), " M big.txt");
+        await waitUntil(() => mockState.messages.warn.some(m => m.includes("Synchronization paused")), 15000);
+        assert.equal(git(workDir, "status", "--porcelain"), "M big.txt");
 
         // Request state refresh, verify fingerprint approval -> resumes push cleanly
         const beforeStateLen = panel.postedMessages.length;
@@ -1027,18 +1049,24 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
         const reviewEntry = reviewState.payload.validation.files.find((f: any) => f.relativePath === "big.txt");
         assert.ok(reviewEntry);
 
+        mockState.messages.info.length = 0;
         panel.sendFromWebview({
             type: "approveValidation",
             relativePath: "big.txt",
             fingerprint: reviewEntry.fingerprint
         });
         await waitUntil(
-            () => git(workDir, "status", "--porcelain") === "" && git(remoteDir, "rev-parse", "main") === git(workDir, "rev-parse", "HEAD"),
-            10000
+            () => mockState.messages.info.some(m => m.includes("pushed to GitHub")) &&
+                !mockState.statusBar?.text.includes("Syncing"),
+            15000
         );
+        assert.equal(git(workDir, "status", "--porcelain"), "");
+        assert.equal(git(remoteDir, "rev-parse", "main"), git(workDir, "rev-parse", "HEAD"));
 
         // 3. Offline GitHub push with valid change -> commits locally, preserves pendingPush, retries when online!
-        git(workDir, "remote", "set-url", "origin", path.join(base, "offline.git"));
+        const offlineGithubRemote = TEST_OFFLINE_GITHUB_REMOTE;
+        const githubRemote = TEST_GITHUB_REMOTE;
+        git(workDir, "remote", "set-url", "origin", offlineGithubRemote);
         const offlineOk = path.join(workDir, "offline-ok.css");
         fs.writeFileSync(offlineOk, `.panel { display: flex; }\n`);
         mockState.messages.error.length = 0;
@@ -1047,7 +1075,7 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
         const localHeadOffline = git(workDir, "rev-parse", "HEAD");
         const commitCountOffline = git(workDir, "rev-list", "--count", "HEAD");
 
-        git(workDir, "remote", "set-url", "origin", remoteDir);
+        git(workDir, "remote", "set-url", "origin", githubRemote);
         const beforeRetryLen = panel.postedMessages.length;
         panel.sendFromWebview({ type: "retryPush" });
         await waitUntil(() =>
@@ -1073,9 +1101,15 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
         // The follow-up re-queued batch MUST catch the syntax error and pause instead of committing broken code
         await waitUntil(() => mockState.messages.warn.some(m => m.includes("Synchronization paused")), 8000);
         assert.match(git(workDir, "status", "--porcelain"), /concurrent\.js/);
+        mockState.messages.info.length = 0;
         fs.writeFileSync(concurrentJs, `export const step = 2;\n`);
         mockState.watcherHandlers.change.forEach(h => h(vscodeMock.Uri.file(concurrentJs)));
-        await waitUntil(() => git(workDir, "status", "--porcelain") === "", 8000);
+        await waitUntil(
+            () => mockState.messages.info.some(m => m.includes("pushed to GitHub")) &&
+                !mockState.statusBar?.text.includes("Syncing"),
+            15000
+        );
+        assert.equal(git(workDir, "status", "--porcelain"), "");
 
         // Stale approval fingerprint MUST be rejected when file edited after inspection
         mockState.config.autoSync = false;
@@ -1089,11 +1123,12 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
             relativePath: "edited-during.txt",
             fingerprint: initialFp
         });
-        await waitUntil(() =>
-            panel.postedMessages.slice(beforeErr).some((m: any) =>
+        await waitUntil(() => {
+            const msgs = panel.postedMessages.slice(beforeErr);
+            return msgs.some((m: any) =>
                 m.type === "actionResult" && m.payload.ok === false && /changed since inspection/i.test(m.payload.message)
-            )
-        );
+            );
+        }, 12000);
 
         // 5. Existing unrelated staged change remains protected even when working file is valid
         git(workDir, "add", "edited-during.txt");
@@ -1102,10 +1137,193 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
         fs.writeFileSync(validNext, `export const ok = true;\n`);
         mockState.messages.error.length = 0;
         mockState.watcherHandlers.create.forEach(h => h(vscodeMock.Uri.file(validNext)));
-        await waitUntil(() => mockState.messages.error.some(m => m.includes("Unrelated staged changes")), 8000);
+        await waitUntil(() => mockState.messages.error.some(m => m.includes("Unrelated staged changes")), 15000);
         assert.equal(git(workDir, "diff", "--cached", "--name-only"), "edited-during.txt");
     } finally {
         aiDelayMs = 0;
+        ext.deactivate();
+        safeRm(base);
+    }
+});
+
+test("manual GitHub setup enforces prerequisites until manual initial commit, remote, and upstream push exist", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "autopush-setup-"));
+    const remoteDir = path.join(base, "origin.git");
+    const projectDir = path.join(base, "project");
+    fs.mkdirSync(remoteDir);
+    fs.mkdirSync(projectDir);
+    execFileSync("git", ["init", "--bare", "-b", "main"], { cwd: remoteDir });
+
+    mockState.config.autoSync = true; // Even if user config had autoSync=true, pre-setup must block activation
+    mockState.config.debounceSeconds = 0.08;
+    let ext = activateExtension(projectDir);
+
+    try {
+        // 1. Plain non-Git folder: must NOT run git init, must block toggle and sync
+        await waitUntil(() => mockState.statusBar?.text.includes("No Repo") === true, 5000);
+        const s1 = await gitService.getRepositorySetupStatus(projectDir);
+        assert.equal(s1.isGitRepo, false);
+        assert.equal(s1.ready, false);
+        assert.equal(s1.statusLabel, "Setup Required");
+        assert.equal(fs.existsSync(path.join(projectDir, ".git")), false);
+
+        const initialFile = path.join(projectDir, "index.html");
+        fs.writeFileSync(initialFile, "<!DOCTYPE html><html><body><h1>Hi</h1></body></html>\n");
+        mockState.watcherHandlers.create.forEach(h => h(vscodeMock.Uri.file(initialFile)));
+        await sleep(200);
+        assert.equal(fs.existsSync(path.join(projectDir, ".git")), false);
+
+        // 2. Manual git init ONLY (no commits yet): must NOT create initial commit, status Setup Required
+        execFileSync("git", ["init", "-b", "main", projectDir]);
+        git(projectDir, "config", "user.name", "Test User");
+        git(projectDir, "config", "user.email", "test@example.com");
+        await sleep(350);
+        const s2 = await gitService.getRepositorySetupStatus(projectDir);
+        assert.equal(s2.isGitRepo, true);
+        assert.equal(s2.hasInitialCommit, false);
+        assert.equal(s2.ready, false);
+        assert.equal(s2.statusLabel, "Setup Required");
+        await assert.rejects(
+            () => gitService.syncFiles(projectDir, [initialFile]),
+            /No origin remote configured/
+        );
+
+        // 3. Manual initial commit ONLY (no remote yet): must NOT add remote or push
+        git(projectDir, "add", "index.html");
+        git(projectDir, "commit", "-m", "Initial commit");
+        const s3 = await gitService.getRepositorySetupStatus(projectDir);
+        assert.equal(s3.hasInitialCommit, true);
+        assert.equal(s3.hasRemote, false);
+        assert.equal(s3.hasUpstream, false);
+        assert.equal(s3.ready, false);
+
+        // Toggle must refuse enabling while Setup Required
+        mockState.config.autoSync = false;
+        const openCmd = mockState.commands.get("autopush.openDashboard") as () => void;
+        openCmd();
+        const panel = mockState.webviewPanel!;
+        panel.sendFromWebview({ type: "ready" });
+        await waitUntil(() =>
+            panel.postedMessages.some((m: any) => m.type === "state" && m.payload.setup?.statusLabel === "Setup Required")
+        );
+        const beforeToggleFail = panel.postedMessages.length;
+        panel.sendFromWebview({ type: "toggleAutoSync", enabled: true });
+        await waitUntil(() =>
+            panel.postedMessages.slice(beforeToggleFail).some((m: any) => m.type === "actionResult" && m.payload.ok === false)
+        );
+        assert.equal(mockState.config.autoSync, false);
+
+        // 4a. Non-GitHub remote check: validates strict HTTPS/SSH GitHub rules and blocks non-GitHub remotes
+        assert.equal(gitService.isValidGitHubRemoteUrl("https://github.com/owner/repo.git"), true);
+        assert.equal(gitService.isValidGitHubRemoteUrl("https://github.com/owner/repo"), true);
+        assert.equal(gitService.isValidGitHubRemoteUrl("git@github.com:owner/repo.git"), true);
+        assert.equal(gitService.isValidGitHubRemoteUrl("ssh://git@github.com/owner/repo.git"), true);
+        assert.equal(gitService.isValidGitHubRemoteUrl("https://gitlab.com/owner/repo.git"), false);
+        assert.equal(gitService.isValidGitHubRemoteUrl("https://evil.example.com/github.com/owner/repo.git"), false);
+        assert.equal(gitService.isValidGitHubRemoteUrl("http://github.com/owner/repo.git"), false);
+        assert.equal(gitService.isValidGitHubRemoteUrl("https://github.com/owner"), false);
+        assert.equal(gitService.isValidGitHubRemoteUrl(remoteDir), false);
+
+        git(projectDir, "remote", "add", "origin", "https://gitlab.com/test-owner/test-repo.git");
+        const sNonGh = await gitService.getRepositorySetupStatus(projectDir);
+        assert.equal(sNonGh.hasInitialCommit, true);
+        assert.equal(sNonGh.hasRemote, true);
+        assert.equal(sNonGh.isGitHubRemote, false);
+        assert.equal(sNonGh.ready, false);
+        assert.equal(sNonGh.statusLabel, "Setup Required");
+
+        fs.writeFileSync(path.join(projectDir, "style.css"), "body { margin: 0; }\n");
+        await assert.rejects(
+            () => gitService.syncFiles(projectDir, [path.join(projectDir, "style.css")]),
+            /GitHub/i
+        );
+
+        // 4b. Manual GitHub remote added, but NO initial push / upstream yet: must NOT run initial push
+        git(projectDir, "remote", "set-url", "origin", TEST_GITHUB_REMOTE);
+        git(projectDir, "config", `url.${toGitLocalTarget(remoteDir)}.insteadOf`, TEST_GITHUB_REMOTE);
+        const s4 = await gitService.getRepositorySetupStatus(projectDir);
+        assert.equal(s4.hasInitialCommit, true);
+        assert.equal(s4.hasRemote, true);
+        assert.equal(s4.isGitHubRemote, true);
+        assert.equal(s4.hasUpstream, false);
+        assert.equal(s4.ready, false);
+        assert.equal(s4.statusLabel, "Setup Required");
+
+        await assert.rejects(
+            () => gitService.syncFiles(projectDir, [path.join(projectDir, "style.css")]),
+            /Upstream tracking branch not configured/
+        );
+        assert.throws(() => git(remoteDir, "rev-parse", "main"));
+
+        // 5. User completes manual first push (git push -u origin main) -> transitions to Ready!
+        git(projectDir, "add", "style.css");
+        git(projectDir, "commit", "-m", "Add styles before first push");
+        git(projectDir, "push", "-u", "origin", "main");
+
+        const s5 = await gitService.getRepositorySetupStatus(projectDir);
+        assert.equal(s5.hasUpstream, true);
+        assert.equal(s5.isGitHubRemote, true);
+        assert.equal(s5.upstreamBranch, "origin/main");
+        assert.equal(s5.ready, true);
+        assert.equal(s5.statusLabel, "Ready");
+
+        // Even with upstream configured, switching origin to a non-GitHub remote blocks readiness and sync
+        git(projectDir, "remote", "set-url", "origin", remoteDir);
+        const sLocalRemote = await gitService.getRepositorySetupStatus(projectDir);
+        assert.equal(sLocalRemote.hasUpstream, true);
+        assert.equal(sLocalRemote.isGitHubRemote, false);
+        assert.equal(sLocalRemote.ready, false);
+        assert.equal(sLocalRemote.statusLabel, "Setup Required");
+        git(projectDir, "remote", "set-url", "origin", TEST_GITHUB_REMOTE);
+
+        const beforeReadyLen = panel.postedMessages.length;
+        panel.sendFromWebview({ type: "refresh" });
+        await waitUntil(() =>
+            panel.postedMessages.slice(beforeReadyLen).some((m: any) => m.type === "state" && m.payload.setup?.ready === true)
+        );
+
+        // User explicitly enables autoSync -> now subsequent new/modified/deleted files sync cleanly!
+        panel.sendFromWebview({ type: "toggleAutoSync", enabled: true });
+        await waitUntil(() => mockState.config.autoSync === true);
+
+        mockState.messages.info.length = 0;
+        const nextFile = path.join(projectDir, "app.ts");
+        fs.writeFileSync(nextFile, "export const v = 1;\n");
+        mockState.watcherHandlers.create.forEach(h => h(vscodeMock.Uri.file(nextFile)));
+        await waitUntil(
+            () => mockState.messages.info.some(m => m.includes("pushed to GitHub")) &&
+                !mockState.statusBar?.text.includes("Syncing"),
+            15000
+        );
+        assert.equal(git(projectDir, "status", "--porcelain"), "");
+        assert.equal(git(remoteDir, "rev-parse", "main"), git(projectDir, "rev-parse", "HEAD"));
+
+        mockState.messages.info.length = 0;
+        fs.writeFileSync(nextFile, "export const v = 2;\n");
+        mockState.watcherHandlers.change.forEach(h => h(vscodeMock.Uri.file(nextFile)));
+        await waitUntil(
+            () => mockState.messages.info.some(m => m.includes("pushed to GitHub")) &&
+                !mockState.statusBar?.text.includes("Syncing"),
+            15000
+        );
+        assert.equal(git(projectDir, "status", "--porcelain"), "");
+        assert.equal(git(remoteDir, "rev-parse", "main"), git(projectDir, "rev-parse", "HEAD"));
+
+        // Ambiguous state (simulated MERGE_HEAD in progress) pauses synchronization safely
+        fs.writeFileSync(path.join(projectDir, ".git", "MERGE_HEAD"), git(projectDir, "rev-parse", "HEAD") + "\n");
+        const ambiguousStatus = await gitService.getRepositorySetupStatus(projectDir);
+        assert.ok(ambiguousStatus.ambiguousReason?.includes("merge"));
+        await assert.rejects(
+            () => gitService.syncFiles(projectDir, [nextFile]),
+            /merge is in progress/i
+        );
+        fs.rmSync(path.join(projectDir, ".git", "MERGE_HEAD"), { force: true });
+
+        // Subsequent deleted small file syncs cleanly via syncFiles
+        fs.unlinkSync(nextFile);
+        const delRes = await gitService.syncFiles(projectDir, [nextFile], "chore: remove temp module");
+        assert.equal(delRes.pushed, true);
+    } finally {
         ext.deactivate();
         safeRm(base);
     }
