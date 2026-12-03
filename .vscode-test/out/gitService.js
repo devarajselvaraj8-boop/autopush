@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.PushFailedError = exports.NonRetryableSyncError = exports.NoChangesError = void 0;
+exports.PushFailedError = exports.ValidationConcurrentChangeError = exports.NonRetryableSyncError = exports.NoChangesError = void 0;
 exports.isGitRepository = isGitRepository;
 exports.resolveRepoRoot = resolveRepoRoot;
 exports.unstageAllChanges = unstageAllChanges;
@@ -54,6 +54,7 @@ const fs = __importStar(require("fs"));
 const path = __importStar(require("path"));
 const aiService_1 = require("./aiService");
 const securityService_1 = require("./securityService");
+const changeValidationService_1 = require("./changeValidationService");
 class NoChangesError extends Error {
     constructor(message) {
         super(message);
@@ -68,6 +69,13 @@ class NonRetryableSyncError extends Error {
     }
 }
 exports.NonRetryableSyncError = NonRetryableSyncError;
+class ValidationConcurrentChangeError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "ValidationConcurrentChangeError";
+    }
+}
+exports.ValidationConcurrentChangeError = ValidationConcurrentChangeError;
 class PushFailedError extends Error {
     pendingPush;
     failureKind;
@@ -504,8 +512,20 @@ async function resolveValidationBatch(root, candidateAbsolutePaths, includeStage
     const preStagedPaths = listStagedRelativePaths(repoRoot, status);
     const stagedSet = new Set(preStagedPaths);
     const statusByRel = new Map(status.files.map(file => [file.path.replace(/\\/g, "/"), file]));
+    const isDirtyInStatus = (rel) => {
+        if (statusByRel.has(rel)) {
+            return true;
+        }
+        for (const p of statusByRel.keys()) {
+            if (p.endsWith("/") && rel.startsWith(p)) {
+                return true;
+            }
+        }
+        return false;
+    };
     const targetRels = candidateAbsolutePaths
         ? filterActionablePaths(repoRoot, status, candidateAbsolutePaths)
+            .filter(isDirtyInStatus)
         : (() => {
             const workingCandidates = status.files
                 .filter(file => (file.index === " " && file.working_dir !== " ") ||
@@ -568,6 +588,21 @@ async function getUnstagedFiles(root) {
     const nonIgnored = (0, securityService_1.filterGitIgnoredPaths)(repoRoot, safeRelative);
     return nonIgnored.map(rel => path.resolve(repoRoot, rel));
 }
+function assertPathsMatchExpectedValidation(repoRoot, paths, expectedValidated) {
+    if (!expectedValidated || expectedValidated.size === 0) {
+        return;
+    }
+    for (const rel of paths) {
+        const expected = expectedValidated.get(rel);
+        if (!expected) {
+            continue;
+        }
+        const current = (0, changeValidationService_1.computeFileFingerprint)(path.resolve(repoRoot, rel), expected.changeType);
+        if (current !== expected.fingerprint) {
+            throw new ValidationConcurrentChangeError(`File '${rel}' changed after validation and must be re-validated.`);
+        }
+    }
+}
 async function syncFiles(root, absolutePaths, customMessage, options) {
     const repoRoot = await resolveRepoRoot(root);
     const git = (0, simple_git_1.simpleGit)(repoRoot);
@@ -613,6 +648,7 @@ async function syncFiles(root, absolutePaths, customMessage, options) {
     if (paths.length === 0 && !(includeStaged && preStagedPaths.length > 0)) {
         throw new NoChangesError("No eligible file changes found.");
     }
+    assertPathsMatchExpectedValidation(repoRoot, paths, options?.expectedValidated);
     // Stage only the eligible files selected by AutoPush.
     if (paths.length > 0) {
         await git.raw(["add", "-A", "--", ...paths]);
@@ -623,6 +659,7 @@ async function syncFiles(root, absolutePaths, customMessage, options) {
     let message = "";
     let stagedFiles = [];
     try {
+        assertPathsMatchExpectedValidation(repoRoot, paths, options?.expectedValidated);
         const stagedStatus = await git.status();
         stagedFiles = getStagedFilePaths(stagedStatus);
         if (stagedFiles.length === 0) {

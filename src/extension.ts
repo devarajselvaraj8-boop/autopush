@@ -17,6 +17,8 @@ import {
     PendingPushInfo,
     NoChangesError,
     NonRetryableSyncError,
+    ValidationConcurrentChangeError,
+    ExpectedValidatedFile,
     PushFailedError,
     isTransientPushFailure
 } from "./gitService";
@@ -58,6 +60,7 @@ let drainTimer: ReturnType<typeof setTimeout> | undefined;
 let dashboardRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 let setupRecheckTimer: ReturnType<typeof setTimeout> | undefined;
 let isSyncing = false;
+let syncEntryInFlight = false;
 let pendingSyncRequested = false;
 
 const pendingFiles = new Set<string>();
@@ -287,6 +290,7 @@ async function runBatchValidation(
     summary: DashboardValidationSummary;
     changedDuringValidation: boolean;
     targetPaths: string[];
+    expectedValidated: Map<string, ExpectedValidatedFile>;
 }> {
     const resolved = await resolveValidationBatch(root, candidatePaths, includeStaged);
 
@@ -300,7 +304,8 @@ async function runBatchValidation(
         return {
             summary: buildValidationSummary(emptyReport),
             changedDuringValidation: false,
-            targetPaths: []
+            targetPaths: [],
+            expectedValidated: new Map()
         };
     }
 
@@ -336,7 +341,13 @@ async function runBatchValidation(
     return {
         summary: buildValidationSummary(report),
         changedDuringValidation,
-        targetPaths: resolved.targets.map(t => t.relativePath)
+        targetPaths: resolved.targets.map(t => t.relativePath),
+        expectedValidated: new Map(
+            report.files.map(file => [
+                file.relativePath,
+                { changeType: file.changeType, fingerprint: file.fingerprint }
+            ])
+        )
     };
 }
 
@@ -512,6 +523,7 @@ function drainQueuedSyncIfNeeded(root: string) {
         isRepoValid &&
         isSetupReady
     ) {
+        clearDebounceTimer();
         pendingSyncRequested = false;
         drainTimer = setTimeout(() => {
             drainTimer = undefined;
@@ -621,8 +633,8 @@ async function runPendingPushRetry(
 }
 
 async function automaticSync(root: string) {
-    if (isSyncing || activeRoot !== root || !isRepoValid || !isSetupReady) {
-        if (isSyncing && isSetupReady) {
+    if (isSyncing || syncEntryInFlight || activeRoot !== root || !isRepoValid || !isSetupReady) {
+        if ((isSyncing || syncEntryInFlight) && isSetupReady) {
             pendingSyncRequested = true;
         }
         return;
@@ -632,28 +644,38 @@ async function automaticSync(root: string) {
         return;
     }
 
-    const setupCheck = await getRepositorySetupStatus(root);
-    isRepoValid = setupCheck.isGitRepo;
-    isSetupReady = setupCheck.ready && !setupCheck.ambiguousReason;
-    if (!setupCheck.ready || setupCheck.ambiguousReason) {
-        const pauseMsg = setupCheck.ambiguousReason ??
-            `Setup required: ${setupCheck.missingSteps.join(", ") || "complete manual GitHub setup first."}`;
-        output.appendLine(`Automatic sync paused: ${pauseMsg}`);
-        updateStatus();
-        DashboardPanel.refreshIfVisible();
-        return;
-    }
-
-    if (pendingFiles.size === 0) {
-        if (pendingPush && !pendingPush.blockedReason) {
-            await runPendingPushRetry(root, false);
+    syncEntryInFlight = true;
+    try {
+        const setupCheck = await getRepositorySetupStatus(root);
+        if (activeRoot !== root || !getAutoSyncEnabled()) {
+            return;
         }
-        return;
-    }
+        isRepoValid = setupCheck.isGitRepo;
+        isSetupReady = setupCheck.ready && !setupCheck.ambiguousReason;
+        if (!setupCheck.ready || setupCheck.ambiguousReason) {
+            const pauseMsg = setupCheck.ambiguousReason ??
+                `Setup required: ${setupCheck.missingSteps.join(", ") || "complete manual GitHub setup first."}`;
+            output.appendLine(`Automatic sync paused: ${pauseMsg}`);
+            updateStatus();
+            DashboardPanel.refreshIfVisible();
+            return;
+        }
 
-    isSyncing = true;
-    pendingSyncRequested = false;
-    modifiedDuringSync.clear();
+        if (pendingFiles.size === 0) {
+            if (pendingPush && !pendingPush.blockedReason) {
+                syncEntryInFlight = false;
+                await runPendingPushRetry(root, false);
+            }
+            return;
+        }
+
+        isSyncing = true;
+        syncEntryInFlight = false;
+        pendingSyncRequested = false;
+        modifiedDuringSync.clear();
+    } finally {
+        syncEntryInFlight = false;
+    }
 
     const files = [...pendingFiles];
 
@@ -710,7 +732,9 @@ async function automaticSync(root: string) {
         }
 
         validationPausedReason = undefined;
-        const result = await syncFiles(root, files);
+        const result = await syncFiles(root, files, undefined, {
+            expectedValidated: validationCheck.expectedValidated
+        });
 
         consumeProcessedFiles(files);
         for (const rel of validationCheck.targetPaths) {
@@ -740,6 +764,9 @@ async function automaticSync(root: string) {
             consumeProcessedFiles(files);
             await persistState();
             output.appendLine(`Skipped sync: ${error.message}`);
+        } else if (error instanceof ValidationConcurrentChangeError) {
+            pendingSyncRequested = true;
+            output.appendLine(`${error.message} Re-queuing synchronization batch.`);
         } else if (error instanceof PushFailedError) {
             consumeProcessedFiles(files);
             pendingPush = error.pendingPush;
@@ -1093,26 +1120,36 @@ async function syncSelectedOrAll(
     }
     const root = activeRoot;
 
-    if (!(await isGitRepository(root))) {
-        isRepoValid = false;
-        isSetupReady = false;
-        updateStatus();
-        throw new Error("This workspace is not a Git repository.");
-    }
-    isRepoValid = true;
-
-    if (files.length > 0 || includeStaged) {
-        const setup = await assertRepositoryReadyForAutoPush(root);
-        isSetupReady = setup.ready && !setup.ambiguousReason;
-    }
-
-    if (isSyncing) {
+    if (isSyncing || syncEntryInFlight) {
         throw new Error("AutoPush is already synchronizing.");
     }
 
-    clearDebounceTimer();
-    clearRetryTimer();
-    isSyncing = true;
+    syncEntryInFlight = true;
+    try {
+        if (!(await isGitRepository(root))) {
+            isRepoValid = false;
+            isSetupReady = false;
+            updateStatus();
+            throw new Error("This workspace is not a Git repository.");
+        }
+        isRepoValid = true;
+
+        if (files.length > 0 || includeStaged) {
+            const setup = await assertRepositoryReadyForAutoPush(root);
+            isSetupReady = setup.ready && !setup.ambiguousReason;
+        }
+
+        if (isSyncing) {
+            throw new Error("AutoPush is already synchronizing.");
+        }
+
+        clearDebounceTimer();
+        clearRetryTimer();
+        isSyncing = true;
+        syncEntryInFlight = false;
+    } finally {
+        syncEntryInFlight = false;
+    }
     modifiedDuringSync.clear();
     updateStatus();
     DashboardPanel.refreshIfVisible();
@@ -1149,7 +1186,10 @@ async function syncSelectedOrAll(
             }
 
             validationPausedReason = undefined;
-            const result = await syncFiles(root, files, customMessage, { includeStaged });
+            const result = await syncFiles(root, files, customMessage, {
+                includeStaged,
+                expectedValidated: validationCheck.expectedValidated
+            });
             consumeProcessedFiles(files);
             for (const rel of validationCheck.targetPaths) {
                 delete approvedValidations[rel];
@@ -1762,6 +1802,7 @@ export function deactivate() {
     disposeWorkspaceWatcher();
     DashboardPanel.disposeIfVisible();
     isSyncing = false;
+    syncEntryInFlight = false;
     pendingSyncRequested = false;
     activeFolder = undefined;
     activeRoot = undefined;

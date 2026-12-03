@@ -8,7 +8,7 @@ import {
     getSafeRelativePaths,
     isSensitivePath
 } from "./securityService";
-import { ValidationChangeType } from "./changeValidationService";
+import { computeFileFingerprint, ValidationChangeType } from "./changeValidationService";
 
 export type PushFailureKind =
     | "diverged"
@@ -150,6 +150,13 @@ export class NonRetryableSyncError extends Error {
     constructor(message: string) {
         super(message);
         this.name = "NonRetryableSyncError";
+    }
+}
+
+export class ValidationConcurrentChangeError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "ValidationConcurrentChangeError";
     }
 }
 
@@ -696,8 +703,21 @@ export async function resolveValidationBatch(
         status.files.map(file => [file.path.replace(/\\/g, "/"), file])
     );
 
+    const isDirtyInStatus = (rel: string): boolean => {
+        if (statusByRel.has(rel)) {
+            return true;
+        }
+        for (const p of statusByRel.keys()) {
+            if (p.endsWith("/") && rel.startsWith(p)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     const targetRels = candidateAbsolutePaths
         ? filterActionablePaths(repoRoot, status, candidateAbsolutePaths)
+            .filter(isDirtyInStatus)
         : (() => {
             const workingCandidates = status.files
                 .filter(file =>
@@ -778,8 +798,41 @@ export async function getUnstagedFiles(
     return nonIgnored.map(rel => path.resolve(repoRoot, rel));
 }
 
+export interface ExpectedValidatedFile {
+    changeType: ValidationChangeType;
+    fingerprint: string;
+}
+
 export interface SyncOptions {
     includeStaged?: boolean;
+    expectedValidated?: ReadonlyMap<string, ExpectedValidatedFile>;
+}
+
+function assertPathsMatchExpectedValidation(
+    repoRoot: string,
+    paths: string[],
+    expectedValidated?: ReadonlyMap<string, ExpectedValidatedFile>
+): void {
+    if (!expectedValidated || expectedValidated.size === 0) {
+        return;
+    }
+
+    for (const rel of paths) {
+        const expected = expectedValidated.get(rel);
+        if (!expected) {
+            continue;
+        }
+
+        const current = computeFileFingerprint(
+            path.resolve(repoRoot, rel),
+            expected.changeType
+        );
+        if (current !== expected.fingerprint) {
+            throw new ValidationConcurrentChangeError(
+                `File '${rel}' changed after validation and must be re-validated.`
+            );
+        }
+    }
 }
 
 export async function syncFiles(
@@ -859,6 +912,8 @@ export async function syncFiles(
         throw new NoChangesError("No eligible file changes found.");
     }
 
+    assertPathsMatchExpectedValidation(repoRoot, paths, options?.expectedValidated);
+
     // Stage only the eligible files selected by AutoPush.
     if (paths.length > 0) {
         await git.raw(["add", "-A", "--", ...paths]);
@@ -872,6 +927,8 @@ export async function syncFiles(
     let stagedFiles: string[] = [];
 
     try {
+        assertPathsMatchExpectedValidation(repoRoot, paths, options?.expectedValidated);
+
         const stagedStatus = await git.status();
         stagedFiles = getStagedFilePaths(stagedStatus);
 

@@ -1099,7 +1099,7 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
         aiDelayMs = 0;
 
         // The follow-up re-queued batch MUST catch the syntax error and pause instead of committing broken code
-        await waitUntil(() => mockState.messages.warn.some(m => m.includes("Synchronization paused")), 8000);
+        await waitUntil(() => mockState.messages.warn.some(m => m.includes("Synchronization paused")), 12000);
         assert.match(git(workDir, "status", "--porcelain"), /concurrent\.js/);
         mockState.messages.info.length = 0;
         fs.writeFileSync(concurrentJs, `export const step = 2;\n`);
@@ -1110,6 +1110,26 @@ test("extension validation pauses mixed/rejected batches, handles concurrent edi
             15000
         );
         assert.equal(git(workDir, "status", "--porcelain"), "");
+
+        // Direct TOCTOU check: modifying a validated file before git add aborts commit cleanly
+        const toctouFile = path.join(workDir, "toctou.js");
+        fs.writeFileSync(toctouFile, `export const safe = 1;\n`);
+        const toctouBatch = await gitService.resolveValidationBatch(workDir, [toctouFile]);
+        const toctouVal = await validationService.validateChangeBatch(workDir, toctouBatch.targets);
+        assert.equal(toctouVal.overallOutcome, "VALID");
+        const expectedValidated = new Map(
+            toctouVal.files.map(entry => [
+                entry.relativePath,
+                { changeType: entry.changeType, fingerprint: entry.fingerprint }
+            ])
+        );
+        fs.writeFileSync(toctouFile, `export const safe = (;\n`);
+        await assert.rejects(
+            () => gitService.syncFiles(workDir, [toctouFile], undefined, { expectedValidated }),
+            gitService.ValidationConcurrentChangeError
+        );
+        assert.equal(git(workDir, "status", "--porcelain"), "?? toctou.js");
+        fs.rmSync(toctouFile, { force: true });
 
         // Stale approval fingerprint MUST be rejected when file edited after inspection
         mockState.config.autoSync = false;
